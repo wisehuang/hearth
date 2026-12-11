@@ -4,3 +4,4 @@ pub mod chores;
 pub mod identity;
 pub mod memos;
 pub mod quota;
+pub mod reminders;

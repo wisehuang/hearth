@@ -12,6 +12,7 @@ use jiff::tz::TimeZone;
 use crate::AppState;
 use crate::domain::chores::{self, local_date};
 use crate::domain::identity::{self, BindOutcome, Person};
+use crate::domain::reminders::{self, CancelOutcome};
 use crate::domain::{memos, quota};
 
 #[derive(Debug, PartialEq)]
@@ -22,6 +23,8 @@ pub enum Command {
     CompleteMemo(i64),
     Brushed,
     Quota,
+    ListReminders,
+    CancelReminder(i64),
     Help,
     Bind(String),
     WhoAmI,
@@ -34,6 +37,9 @@ pub const HELP: &str = "指令：
 完成 <編號>：完成備忘（例：完成 3）
 刷了：今天的維妮刷牙完成
 額度：本月推播用量
+提醒清單：還沒送出的提醒
+取消提醒 <編號>：取消提醒
+hearth <一句話>：用說的設定提醒或備忘（例：hearth 明天 18:00 提醒我帶維妮看醫生）
 我是 <名字>：綁定帳號（例：我是 vicky）
 我是誰：查看綁定";
 
@@ -44,6 +50,7 @@ pub fn parse(text: &str) -> Option<Command> {
         "清單" => return Some(Command::ListMemos),
         "刷了" => return Some(Command::Brushed),
         "額度" => return Some(Command::Quota),
+        "提醒清單" => return Some(Command::ListReminders),
         "說明" => return Some(Command::Help),
         "我是誰" => return Some(Command::WhoAmI),
         _ => {}
@@ -53,6 +60,11 @@ pub fn parse(text: &str) -> Option<Command> {
         && rest.starts_with(char::is_whitespace)
     {
         return Some(Command::AddMemo(rest.trim().to_owned()));
+    }
+    if let Some(rest) = t.strip_prefix("取消提醒")
+        && let Ok(id) = rest.trim().trim_start_matches('#').parse()
+    {
+        return Some(Command::CancelReminder(id));
     }
     if let Some(rest) = t.strip_prefix("完成")
         && let Ok(id) = rest.trim().trim_start_matches('#').parse()
@@ -129,7 +141,11 @@ pub async fn respond(
         Command::Today => today(state, now).await?,
         Command::ListMemos => memo_list(&memos::open(pool).await?),
         Command::Quota => quota_text(state, now).await?,
-        Command::AddMemo(_) | Command::CompleteMemo(_) | Command::Brushed => {
+        Command::ListReminders => reminder_list(state, now).await?,
+        Command::AddMemo(_)
+        | Command::CompleteMemo(_)
+        | Command::Brushed
+        | Command::CancelReminder(_) => {
             let Some(p) = person().await? else {
                 return Ok(Some(match user_id {
                     Some(_) => bind_hint(state).await?,
@@ -142,9 +158,10 @@ pub async fn respond(
     Ok(Some(reply))
 }
 
-const NO_USER_ID: &str = "LINE 沒有提供你的帳號資訊，無法辨識是誰。請更新 LINE App 後再試。";
+pub(crate) const NO_USER_ID: &str =
+    "LINE 沒有提供你的帳號資訊，無法辨識是誰。請更新 LINE App 後再試。";
 
-async fn bind_hint(state: &AppState) -> Result<String> {
+pub(crate) async fn bind_hint(state: &AppState) -> Result<String> {
     let examples: Vec<String> = identity::slugs(&state.db)
         .await?
         .iter()
@@ -180,6 +197,16 @@ async fn person_command(
                 chores::CompleteOutcome::NotFound => "今天沒有刷牙這項".to_owned(),
             }
         }
+        Command::CancelReminder(id) => match reminders::cancel(pool, id).await? {
+            CancelOutcome::Cancelled(r) => format!(
+                "已取消提醒 #{}：{} {}",
+                r.id,
+                local_datetime_label(r.fire_at, now, &state.tz),
+                r.text
+            ),
+            CancelOutcome::NotPending => format!("提醒 #{id} 已經送出或失效，無法取消"),
+            CancelOutcome::NotFound => format!("找不到提醒 #{id}"),
+        },
         _ => unreachable!("only person-scoped commands are routed here"),
     })
 }
@@ -246,6 +273,42 @@ fn done_line(s: &chores::ChoreStatus, tz: &TimeZone) -> String {
     }
 }
 
+async fn reminder_list(state: &AppState, now: Timestamp) -> Result<String> {
+    let upcoming = reminders::upcoming(&state.db).await?;
+    if upcoming.is_empty() {
+        return Ok("沒有待送出的提醒".to_owned());
+    }
+    let mut out = String::from("待送出的提醒：");
+    for r in upcoming {
+        out.push_str(&format!(
+            "\n#{} {} {}",
+            r.id,
+            local_datetime_label(r.fire_at, now, &state.tz),
+            r.text
+        ));
+    }
+    Ok(out)
+}
+
+/// "12/18（五）18:00" in the business time zone, with the year in front
+/// ("2027/1/2（六）09:00") when `t` is not in the same year as `now`, so a
+/// reminder in an unexpected year is noticeable.
+pub(crate) fn local_datetime_label(t: Timestamp, now: Timestamp, tz: &TimeZone) -> String {
+    let z = t.to_zoned_datetime(tz.clone());
+    let year = if z.year() == now.to_zoned_datetime(tz.clone()).year() {
+        String::new()
+    } else {
+        format!("{}/", z.year())
+    };
+    format!(
+        "{year}{}/{}（{}）{}",
+        z.month(),
+        z.day(),
+        weekday_zh(z.weekday()),
+        z.strftime("%H:%M")
+    )
+}
+
 fn hhmm(t: Timestamp, tz: &TimeZone) -> String {
     t.to_zoned_datetime(tz.clone())
         .strftime("%H:%M")
@@ -289,6 +352,9 @@ mod tests {
         assert_eq!(parse("我是誰"), Some(Command::WhoAmI));
         assert_eq!(parse("刷了"), Some(Command::Brushed));
         assert_eq!(parse("遛了"), None, "walks are not tracked");
+        assert_eq!(parse("提醒清單"), Some(Command::ListReminders));
+        assert_eq!(parse("取消提醒 #5"), Some(Command::CancelReminder(5)));
+        assert_eq!(parse("取消提醒吧"), None);
     }
 
     fn state(db: PgPool) -> AppState {
@@ -298,6 +364,7 @@ mod tests {
             db,
             // Closed port: LINE lookups fail fast and the reply degrades.
             line: LineClient::with_base_url("t".into(), "http://127.0.0.1:1".into()),
+            ai: None,
             tz: TimeZone::get("Asia/Taipei").unwrap(),
             tasks: Default::default(),
         }
@@ -387,6 +454,40 @@ mod tests {
                 .contains("沒有提供你的帳號")
         );
         assert_eq!(say(&s, None, "隨便聊").await, None);
+    }
+
+    #[sqlx::test]
+    async fn reminder_list_and_cancel(pool: PgPool) {
+        let s = state(pool);
+        let list = say(&s, None, "提醒清單").await.unwrap();
+        assert!(
+            list.contains("12/18（五）18:00 記得帶維妮去看醫生"),
+            "{list}"
+        );
+        let id: i64 = list
+            .split('#')
+            .nth(1)
+            .unwrap()
+            .split(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        assert!(
+            say(&s, Some("U9"), &format!("取消提醒 {id}"))
+                .await
+                .unwrap()
+                .contains("請先綁定")
+        );
+        say(&s, Some("Uj"), "我是 jonathan").await;
+        assert_eq!(
+            say(&s, Some("Uj"), &format!("取消提醒 {id}"))
+                .await
+                .unwrap(),
+            format!("已取消提醒 #{id}：12/18（五）18:00 記得帶維妮去看醫生")
+        );
+        assert_eq!(say(&s, None, "提醒清單").await.unwrap(), "沒有待送出的提醒");
     }
 
     #[sqlx::test]

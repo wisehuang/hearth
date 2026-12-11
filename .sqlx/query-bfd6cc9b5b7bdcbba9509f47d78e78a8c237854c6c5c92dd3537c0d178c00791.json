@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE scheduled_pushes SET sent_at = now() WHERE kind = 'reminder'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "bfd6cc9b5b7bdcbba9509f47d78e78a8c237854c6c5c92dd3537c0d178c00791"
+}

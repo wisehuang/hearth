@@ -1,5 +1,6 @@
 //! Webhook entry point and event dispatch.
 
+pub mod assistant;
 pub mod commands;
 
 use std::sync::Arc;
@@ -86,13 +87,15 @@ async fn dispatch(state: Arc<AppState>, events: Vec<Event>) {
     }
 }
 
-/// One event from the allowed group. Text messages go to the command layer;
-/// postbacks (Flex buttons) arrive in a later step.
+/// One event from the allowed group. Text is a command if it matches one
+/// exactly; otherwise, if addressed to the bot ("hearth …" or @-mention), it
+/// goes to the AI; anything else is chat. Postbacks arrive in a later step.
 async fn handle(state: &AppState, event: &Event) {
-    let EventKind::Message {
-        message: InboundMessage::Text { text },
-    } = &event.kind
-    else {
+    let EventKind::Message { message } = &event.kind else {
+        tracing::debug!(event_id = %event.webhook_event_id, kind = ?event.kind, "no handler for event");
+        return;
+    };
+    let InboundMessage::Text { text, .. } = message else {
         tracing::debug!(event_id = %event.webhook_event_id, kind = ?event.kind, "no handler for event");
         return;
     };
@@ -100,7 +103,16 @@ async fn handle(state: &AppState, event: &Event) {
         Source::Group { user_id, .. } => user_id.as_deref(),
         _ => None,
     };
-    let reply = match commands::respond(state, user_id, text, jiff::Timestamp::now()).await {
+    let now = jiff::Timestamp::now();
+    let result = match assistant::trigger(text, message.mentions_bot()) {
+        Some(request) if commands::parse(text).is_none() => {
+            assistant::respond(state, user_id, request, now)
+                .await
+                .map(Some)
+        }
+        _ => commands::respond(state, user_id, text, now).await,
+    };
+    let reply = match result {
         Ok(Some(reply)) => reply,
         Ok(None) => return,
         Err(err) => {

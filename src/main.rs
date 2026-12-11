@@ -32,6 +32,8 @@ async fn main() -> Result<()> {
         port = config.port,
         tz = config.tz.iana_name(),
         pairing_mode = config.allowed_group_id.is_none(),
+        ai_enabled = config.openai_api_key.is_some(),
+        ai_model = %config.openai_model,
         "starting hearth"
     );
 
@@ -47,6 +49,9 @@ async fn main() -> Result<()> {
         allowed_group_id: config.allowed_group_id,
         db,
         line: hearth::line::client::LineClient::new(config.channel_access_token),
+        ai: config
+            .openai_api_key
+            .map(|key| hearth::ai::AiClient::new(key, config.openai_model.clone())),
         tz: config.tz,
         tasks: TaskTracker::new(),
     });

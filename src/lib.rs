@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod config;
 pub mod db;
 pub mod domain;
@@ -21,6 +22,8 @@ pub struct AppState {
     pub allowed_group_id: Option<String>,
     pub db: PgPool,
     pub line: line::client::LineClient,
+    /// `None` when OPENAI_API_KEY is unset: natural-language input is off.
+    pub ai: Option<ai::AiClient>,
     /// Business time zone (TZ_NAME) for "today" and displayed times.
     pub tz: jiff::tz::TimeZone,
     /// Background work spawned after a webhook was already answered 200.

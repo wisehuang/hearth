@@ -332,6 +332,7 @@ mod tests {
             allowed_group_id: group.map(Into::into),
             db,
             line: LineClient::with_base_url("t".into(), server.uri()),
+            ai: None,
             tz: jiff::tz::TimeZone::get("Asia/Taipei").unwrap(),
             tasks: Default::default(),
         }

@@ -82,9 +82,31 @@ pub enum EventKind {
 pub enum Message {
     Text {
         text: String,
+        /// Present when the text mentions someone; `isSelf` marks the bot.
+        #[serde(default)]
+        mention: Option<Mention>,
     },
     #[serde(other)]
     Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Mention {
+    pub mentionees: Vec<Mentionee>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Mentionee {
+    #[serde(default)]
+    pub is_self: bool,
+}
+
+impl Message {
+    /// Whether this message @-mentions the bot itself.
+    pub fn mentions_bot(&self) -> bool {
+        matches!(self, Message::Text { mention: Some(m), .. } if m.mentionees.iter().any(|x| x.is_self))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -172,7 +194,8 @@ mod tests {
             e.kind,
             EventKind::Message {
                 message: Message::Text {
-                    text: "今天".into()
+                    text: "今天".into(),
+                    mention: None,
                 }
             }
         );
@@ -219,6 +242,25 @@ mod tests {
                 message: Message::Other
             }
         );
+    }
+
+    #[test]
+    fn detects_mention_of_the_bot() {
+        // Shape from the reference's "mention to a bot" example.
+        let m: Message = serde_json::from_value(json!({
+            "type": "text", "id": "1", "text": "@hearth 明天提醒我",
+            "mention": {"mentionees": [
+                {"index": 0, "length": 7, "type": "user", "userId": "Ubot", "isSelf": true}
+            ]}
+        }))
+        .unwrap();
+        assert!(m.mentions_bot());
+        let other: Message = serde_json::from_value(json!({
+            "type": "text", "id": "1", "text": "@Vicky 嗨",
+            "mention": {"mentionees": [{"index": 0, "length": 6, "type": "user", "userId": "Uv", "isSelf": false}]}
+        }))
+        .unwrap();
+        assert!(!other.mentions_bot());
     }
 
     #[test]

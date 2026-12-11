@@ -11,6 +11,9 @@ pub struct Config {
     /// Bearer token for outbound API calls (reply/push).
     pub channel_access_token: String,
     pub database_url: String,
+    /// Natural-language input is disabled without it.
+    pub openai_api_key: Option<String>,
+    pub openai_model: String,
     /// `ACCOUNT_MAP_OVERRIDE`: (line_user_id, person slug) pairs, the only way
     /// to rebind an already-bound account. Applied at startup.
     pub account_overrides: Vec<(String, String)>,
@@ -47,6 +50,9 @@ impl Config {
 
         let channel_access_token =
             get("LINE_CHANNEL_ACCESS_TOKEN").context("LINE_CHANNEL_ACCESS_TOKEN is required")?;
+        let openai_api_key = get("OPENAI_API_KEY");
+        let openai_model =
+            get("OPENAI_MODEL").unwrap_or_else(|| crate::ai::DEFAULT_MODEL.to_owned());
         let database_url = get("DATABASE_URL").context("DATABASE_URL is required")?;
 
         // JSON object {"U...": "jonathan"}. Slugs are checked against the DB
@@ -88,6 +94,8 @@ impl Config {
             channel_secret,
             channel_access_token,
             database_url,
+            openai_api_key,
+            openai_model,
             account_overrides,
             allowed_group_id,
             tz,
@@ -175,6 +183,16 @@ mod tests {
         ] {
             assert!(parse(&[("ACCOUNT_MAP_OVERRIDE", bad)]).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn openai_settings_are_optional() {
+        let c = parse(&[]).unwrap();
+        assert!(c.openai_api_key.is_none());
+        assert_eq!(c.openai_model, "gpt-6-luna");
+        let c = parse(&[("OPENAI_API_KEY", "sk-x"), ("OPENAI_MODEL", "gpt-6.2-sol")]).unwrap();
+        assert_eq!(c.openai_api_key.as_deref(), Some("sk-x"));
+        assert_eq!(c.openai_model, "gpt-6.2-sol");
     }
 
     #[test]
