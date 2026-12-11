@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT ci.id, ci.assignee_person_id, c.name, c.due_local_time\n           FROM chore_instances ci\n           JOIN chores c ON c.id = ci.chore_id\n           WHERE ci.date = $1 AND c.remind_if_undone\n             AND ci.done_at IS NULL AND ci.reminded_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "chore_instances",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "assignee_person_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "chore_instances",
+            "name": "assignee_person_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "chores",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "due_local_time",
+        "type_info": "Time",
+        "origin": {
+          "Table": {
+            "table": "chores",
+            "name": "due_local_time"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Date"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "fa5c6008e352ed4305a19aec7a61597bd4a765e340bd95363aac98c5825d68c9"
+}

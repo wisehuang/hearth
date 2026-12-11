@@ -33,6 +33,16 @@ pub async fn person_for(pool: &PgPool, line_user_id: &str) -> Result<Option<Pers
     .await?)
 }
 
+/// All persons in rota order.
+pub async fn persons(pool: &PgPool) -> Result<Vec<Person>> {
+    Ok(sqlx::query_as!(
+        Person,
+        "SELECT id, slug, display_name FROM persons ORDER BY rota_order"
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
 /// All person slugs in rota order (what `我是 <slug>` accepts).
 pub async fn slugs(pool: &PgPool) -> Result<Vec<String>> {
     Ok(

@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO daily_reminders (local_time, text, next_fire_at, person_ids, rota_start_date)\n         VALUES ($1, $2, $3, $4, $5) RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "daily_reminders",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Time",
+        "Text",
+        "Timestamptz",
+        "Int8Array",
+        "Date"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6c2d6abf3758d3dde7e5d3c80efce1152a86bf70b96ce6a4f4fbe5f9fc92f79b"
+}

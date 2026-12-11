@@ -59,8 +59,9 @@ pub async fn respond(
     // Loaded before recording this request, so it isn't in its own context.
     let context = conversation::context(&state.db, now, quoted).await?;
     conversation::record_user(&state.db, now, speaker, request).await?;
+    let members = identity::persons(&state.db).await?;
     let action = match ai
-        .interpret(&context, request, speaker, now, &state.tz)
+        .interpret(&context, request, speaker, &members, now, &state.tz)
         .await
     {
         // Binding is permanent (only ACCOUNT_MAP_OVERRIDE undoes it), so the
@@ -125,7 +126,8 @@ mod tests {
     }
 
     fn action(name: &str, text: &str, remind_at: Option<&str>) -> Value {
-        json!({"action": name, "remind_at": remind_at, "id": null, "text": text, "question": null})
+        json!({"action": name, "remind_at": remind_at, "daily": false, "assignees": [], "rotate": false,
+               "id": null, "text": text, "question": null})
     }
 
     fn state(db: PgPool, ai: Option<&MockServer>) -> AppState {
@@ -169,7 +171,7 @@ mod tests {
         let ai = openai(action("reminder", "繳電費", Some("2026-12-12T09:00"))).await;
         let s = state(pool.clone(), Some(&ai));
         let reply = say(&s, Some("Uj"), "明天早上九點提醒我繳電費").await;
-        let r = reminders::upcoming(&pool)
+        let r = reminders::upcoming(&pool, &s.tz)
             .await
             .unwrap()
             .into_iter()

@@ -29,25 +29,40 @@ const REMIND_AFTER: SignedDuration = SignedDuration::from_mins(15);
 /// reminder that late is noise anyway).
 const MAX_AGE: SignedDuration = SignedDuration::from_hours(23);
 
-/// What a queued push says. `{"text": "..."}` is the minimal form (used by
-/// the one-off reminder migration); a mention notifies that LINE account.
+/// What a queued push says: `text`, addressed to `persons` (ids, in order).
+/// Persons are resolved to their LINE account only when sent, so someone who
+/// binds after a reminder was set is still mentioned. `{"text": "..."}` (the
+/// one-off reminder migration) stays valid; unknown fields are ignored.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Payload {
     pub text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mention_user_id: Option<String>,
-    /// Shown instead of a mention when the person has no bound account.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mention_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub persons: Vec<i64>,
 }
 
 impl Payload {
-    fn message(&self) -> Message {
-        match (&self.mention_user_id, &self.mention_name) {
-            (Some(uid), _) => Message::mention_prefixed(uid, &self.text),
-            (None, Some(name)) => Message::text(format!("{name} {}", self.text)),
-            (None, None) => Message::text(&self.text),
-        }
+    /// The message to push, and the same as plain text with names (what the
+    /// conversation context records).
+    async fn render(&self, pool: &sqlx::PgPool) -> Result<(Message, String)> {
+        let rows = sqlx::query!(
+            "SELECT id, display_name, primary_line_user_id FROM persons WHERE id = ANY($1)",
+            &self.persons
+        )
+        .fetch_all(pool)
+        .await?;
+        // Payload order, not row order; an id that no longer exists is dropped.
+        let to: Vec<(Option<&str>, &str)> = self
+            .persons
+            .iter()
+            .filter_map(|id| rows.iter().find(|r| r.id == *id))
+            .map(|r| (r.primary_line_user_id.as_deref(), r.display_name.as_str()))
+            .collect();
+        let plain = to
+            .iter()
+            .map(|(_, name)| format!("@{name} "))
+            .chain([self.text.clone()])
+            .collect();
+        Ok((Message::addressed(&to, &self.text), plain))
     }
 }
 
@@ -91,13 +106,11 @@ async fn enqueue_chore_reminders(
     now: Timestamp,
 ) -> Result<()> {
     let open = sqlx::query!(
-        r#"SELECT ci.id, c.name, c.due_local_time,
-                  p.display_name AS "assignee?", p.primary_line_user_id AS "mention?"
+        "SELECT ci.id, ci.assignee_person_id, c.name, c.due_local_time
            FROM chore_instances ci
            JOIN chores c ON c.id = ci.chore_id
-           LEFT JOIN persons p ON p.id = ci.assignee_person_id
            WHERE ci.date = $1 AND c.remind_if_undone
-             AND ci.done_at IS NULL AND ci.reminded_at IS NULL"#,
+             AND ci.done_at IS NULL AND ci.reminded_at IS NULL",
         today.to_sqlx()
     )
     .fetch_all(&state.db)
@@ -118,8 +131,7 @@ async fn enqueue_chore_reminders(
                 row.name,
                 due_time.strftime("%H:%M")
             ),
-            mention_user_id: row.mention,
-            mention_name: row.assignee,
+            persons: row.assignee_person_id.into_iter().collect(),
         };
         let mut tx = state.db.begin().await?;
         let claimed = sqlx::query!(
@@ -213,23 +225,16 @@ async fn deliver_due(state: &AppState, now: Timestamp) -> Result<()> {
             continue;
         }
 
-        match state
-            .line
-            .push(group_id, &[payload.message()], row.retry_key)
-            .await
-        {
+        let (message, plain) = payload.render(pool).await?;
+        match state.line.push(group_id, &[message], row.retry_key).await {
             Ok(ids) => {
                 if record_sent(pool, row.id, &row.kind, recipients, now).await? {
                     tracing::info!(id = row.id, kind = %row.kind, recipients, "push sent");
                     // Context for the AI, and lets a reply quoting this push
                     // reach the bot. Already sent, so a failure here is only logged.
-                    if let Err(err) = conversation::record_bot(
-                        pool,
-                        now,
-                        &payload.text,
-                        ids.first().map(String::as_str),
-                    )
-                    .await
+                    if let Err(err) =
+                        conversation::record_bot(pool, now, &plain, ids.first().map(String::as_str))
+                            .await
                     {
                         tracing::warn!(error = %err, id = row.id, "recording pushed message failed");
                     }
@@ -500,6 +505,8 @@ mod tests {
             &pool,
             jiff::civil::time(8, 0, 0, 0),
             "吃藥",
+            &[],
+            false,
             ts("2026-12-12T01:00:00Z"),
             &s.tz,
         )
@@ -544,6 +551,59 @@ mod tests {
         assert_eq!(pushes(&server).await.len(), 4, "stopped");
     }
 
+    #[sqlx::test]
+    async fn rotating_reminder_mentions_whose_turn_it_is(pool: PgPool) {
+        identity::bind(&pool, "Uv", "vicky").await.unwrap();
+        let ids: Vec<i64> = sqlx::query_scalar!("SELECT id FROM persons ORDER BY slug DESC")
+            .fetch_all(&pool)
+            .await
+            .unwrap(); // [vicky, jonathan]
+        let server = line(200).await;
+        let s = state(pool.clone(), &server, Some("C1"));
+        // Set 12/12 09:00 Taipei: Vicky today at 21:00, then Jonathan.
+        let set = ts("2026-12-12T01:00:00Z");
+        reminders::schedule_daily(
+            &pool,
+            jiff::civil::time(21, 0, 0, 0),
+            "刷牙",
+            &ids,
+            true,
+            set,
+            &s.tz,
+        )
+        .await
+        .unwrap();
+        // A one-off for Jonathan, who binds only after it was set.
+        reminders::schedule(&pool, ts("2026-12-13T13:00:00Z"), "倒垃圾", &ids[1..])
+            .await
+            .unwrap();
+
+        tick(&s, ts("2026-12-12T13:00:00Z")).await.unwrap();
+        identity::bind(&pool, "Uj", "jonathan").await.unwrap();
+        tick(&s, ts("2026-12-13T13:00:00Z")).await.unwrap();
+        let sent: Vec<_> = pushes(&server)
+            .await
+            .iter()
+            .map(|r| body(r)["messages"][0].clone())
+            .collect();
+        let mention = |uid: &str, text: &str| {
+            json!({"type": "textV2", "text": format!("{{p0}} {text}"),
+                   "substitution": {"p0": {"type": "mention", "mentionee": {"type": "user", "userId": uid}}}})
+        };
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0], mention("Uv", "刷牙"));
+        assert!(sent[1..].contains(&mention("Uj", "刷牙")), "{sent:?}");
+        assert!(sent[1..].contains(&mention("Uj", "倒垃圾")), "{sent:?}");
+
+        let recorded = sqlx::query_scalar!(
+            "SELECT text FROM conversation WHERE role = 'assistant' ORDER BY id LIMIT 1"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(recorded, "@Vicky 刷牙", "context names who was tagged");
+    }
+
     // 2026-12-12 is Vicky's brushing day; due 21:30 Taipei = 13:30Z.
 
     #[sqlx::test]
@@ -563,8 +623,8 @@ mod tests {
             body(&sent[0])["messages"][0],
             json!({
                 "type": "textV2",
-                "text": "{who} 提醒：維妮刷牙（21:30）還沒完成",
-                "substitution": {"who": {"type": "mention", "mentionee": {"type": "user", "userId": "Uv"}}}
+                "text": "{p0} 提醒：維妮刷牙（21:30）還沒完成",
+                "substitution": {"p0": {"type": "mention", "mentionee": {"type": "user", "userId": "Uv"}}}
             })
         );
     }

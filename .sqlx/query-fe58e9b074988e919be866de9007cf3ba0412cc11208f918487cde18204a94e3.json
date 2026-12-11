@@ -1,0 +1,88 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, local_time, text, next_fire_at, person_ids, rota_start_date\n         FROM daily_reminders WHERE next_fire_at <= $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "daily_reminders",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "local_time",
+        "type_info": "Time",
+        "origin": {
+          "Table": {
+            "table": "daily_reminders",
+            "name": "local_time"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "text",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "daily_reminders",
+            "name": "text"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "next_fire_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "daily_reminders",
+            "name": "next_fire_at"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "person_ids",
+        "type_info": "Int8Array",
+        "origin": {
+          "Table": {
+            "table": "daily_reminders",
+            "name": "person_ids"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "rota_start_date",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "daily_reminders",
+            "name": "rota_start_date"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "fe58e9b074988e919be866de9007cf3ba0412cc11208f918487cde18204a94e3"
+}

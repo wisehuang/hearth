@@ -26,6 +26,7 @@ hearth 刷好了：今天的維妮刷牙完成
 hearth 記一下買飼料／hearth 備忘清單／hearth 完成 3
 hearth 明天 18:00 提醒我帶維妮看醫生／hearth 提醒清單／hearth 取消提醒 5
 hearth 每天 08:00 提醒吃藥：每天重複的提醒
+hearth 每天 20:00 提醒倒垃圾，輪流，今天我：每天輪流 @ 一個人
 hearth 記住維妮對雞肉過敏／hearth 維妮對什麼過敏？
 hearth 記憶清單／hearth 忘記 ab12cd34
 hearth 額度：本月推播用量
@@ -203,30 +204,71 @@ async fn person_action(
         Action::Reminder {
             at,
             text,
-            daily: true,
+            daily,
+            assignees,
+            rotate,
         } => {
-            let r = reminders::schedule_daily(pool, at.time(), &text, now, tz).await?;
-            format!(
-                "已設定提醒 #{}：{} {}（下一次 {}）\n每天都會推播一次，會用掉群組每月 {} 則免費訊息的一部分\n（取消：hearth 取消提醒 {}）",
-                r.id,
-                reminder_when(&r, now, tz),
-                r.text,
-                local_datetime_label(r.fire_at, now, tz),
-                quota::MONTHLY_FREE_MESSAGES,
-                r.id
-            )
-        }
-        Action::Reminder { at, text, .. } => {
-            let fire_at = at.to_zoned_datetime(tz.clone())?.timestamp();
-            let when = local_datetime_label(fire_at, now, tz);
-            if fire_at <= now {
-                format!("{when} 已經過了，要改成什麼時候？")
-            } else {
-                let r = reminders::schedule(pool, fire_at, &text).await?;
+            let members = identity::persons(pool).await?;
+            let mut persons = Vec::new();
+            for slug in &assignees {
+                match members.iter().find(|m| &m.slug == slug) {
+                    Some(m) => persons.push(m.id),
+                    None => {
+                        let known: Vec<&str> = members.iter().map(|m| m.slug.as_str()).collect();
+                        return Ok(format!(
+                            "找不到「{slug}」，可以提醒的人：{}",
+                            known.join("、")
+                        ));
+                    }
+                }
+            }
+            if rotate {
+                // Decision 2026-12-11: with no one named the speaker starts
+                // (today); everyone not named follows in rota order, so a
+                // rota always covers everyone.
+                if persons.is_empty() {
+                    persons.push(p.id);
+                }
+                for m in &members {
+                    if !persons.contains(&m.id) {
+                        persons.push(m.id);
+                    }
+                }
+            }
+            if daily {
+                let r =
+                    reminders::schedule_daily(pool, at.time(), &text, &persons, rotate, now, tz)
+                        .await?;
+                let at: String = r.people.iter().map(|n| format!(" @{n}")).collect();
+                let turns = if r.rotate {
+                    "，之後每天輪流"
+                } else {
+                    ""
+                };
                 format!(
-                    "已設定提醒 #{}：{when} {}\n（取消：hearth 取消提醒 {}）",
-                    r.id, r.text, r.id
+                    "已設定提醒 #{}：{} {}\n下一次 {}{at}{turns}\n每天都會推播一次，會用掉群組每月 {} 則免費訊息的一部分\n（取消：hearth 取消提醒 {}）",
+                    r.id,
+                    reminder_when(&r, now, tz),
+                    r.text,
+                    local_datetime_label(r.fire_at, now, tz),
+                    quota::MONTHLY_FREE_MESSAGES,
+                    r.id
                 )
+            } else {
+                let fire_at = at.to_zoned_datetime(tz.clone())?.timestamp();
+                let when = local_datetime_label(fire_at, now, tz);
+                if fire_at <= now {
+                    format!("{when} 已經過了，要改成什麼時候？")
+                } else {
+                    let r = reminders::schedule(pool, fire_at, &text, &persons).await?;
+                    format!(
+                        "已設定提醒 #{}：{when} {}{}\n（取消：hearth 取消提醒 {}）",
+                        r.id,
+                        r.text,
+                        mentions(&r),
+                        r.id
+                    )
+                }
             }
         }
         Action::CancelReminder { id } => match reminders::cancel(pool, id).await? {
@@ -326,6 +368,7 @@ async fn today(state: &AppState, now: Timestamp) -> Result<Message> {
     let tz = &state.tz;
     let date = local_date(now, tz);
     let chores = chores::day_status(&state.db, date).await?;
+    let daily = reminders::daily_on(&state.db, date, tz).await?;
     let deferred = reminders::deferred(&state.db, now - DEFERRED_WINDOW).await?;
     let open = memos::open(&state.db).await?;
 
@@ -362,6 +405,24 @@ async fn today(state: &AppState, now: Timestamp) -> Result<Message> {
         alt.push_str(&format!("\n・{label}：{status}"));
         body.push(json!({"type": "box", "layout": "horizontal", "margin": "md", "spacing": "md",
                          "contents": [{"type": "text", "text": label, "wrap": true, "gravity": "center"}, right]}));
+    }
+
+    if !daily.is_empty() {
+        let mut text = String::from("每天的提醒：");
+        for r in &daily {
+            text.push_str(&format!(
+                "\n{} {}{}",
+                hhmm(r.fire_at, tz),
+                r.text,
+                mentions(r)
+            ));
+        }
+        alt.push('\n');
+        alt.push_str(&text);
+        body.push(json!({"type": "separator", "margin": "lg"}));
+        body.push(
+            json!({"type": "text", "text": text, "wrap": true, "size": "sm", "margin": "lg"}),
+        );
     }
 
     if !deferred.is_empty() {
@@ -463,20 +524,32 @@ fn done_line(s: &chores::ChoreStatus, tz: &TimeZone) -> String {
 }
 
 async fn reminder_list(state: &AppState, now: Timestamp) -> Result<String> {
-    let upcoming = reminders::upcoming(&state.db).await?;
+    let upcoming = reminders::upcoming(&state.db, &state.tz).await?;
     if upcoming.is_empty() {
         return Ok("沒有待送出的提醒".to_owned());
     }
     let mut out = String::from("待送出的提醒：");
     for r in upcoming {
         out.push_str(&format!(
-            "\n#{} {} {}",
+            "\n#{} {} {}{}",
             r.id,
             reminder_when(&r, now, &state.tz),
-            r.text
+            r.text,
+            mentions(&r)
         ));
     }
     Ok(out)
+}
+
+/// Who an occurrence tags: "（@Vicky，輪流）", "（@Jonathan @Vicky）", or
+/// nothing when it tags no one.
+fn mentions(r: &reminders::Reminder) -> String {
+    if r.people.is_empty() {
+        return String::new();
+    }
+    let at: Vec<String> = r.people.iter().map(|n| format!("@{n}")).collect();
+    let turns = if r.rotate { "，輪流" } else { "" };
+    format!("（{}{turns}）", at.join(" "))
 }
 
 /// "每天 08:00" for a daily reminder, else its date and time.
@@ -626,6 +699,8 @@ mod tests {
                 at: jiff::civil::date(2026, 12, 20).at(9, 0, 0, 0),
                 text: "x".into(),
                 daily: false,
+                assignees: vec![],
+                rotate: false,
             },
         ] {
             assert!(
@@ -682,6 +757,8 @@ mod tests {
                 at: jiff::civil::date(2026, 12, 13).at(9, 0, 0, 0),
                 text: "繳電費".into(),
                 daily: false,
+                assignees: vec![],
+                rotate: false,
             },
         )
         .await;
@@ -696,6 +773,8 @@ mod tests {
                 at: jiff::civil::date(2026, 12, 12).at(9, 0, 0, 0),
                 text: "x".into(),
                 daily: false,
+                assignees: vec![],
+                rotate: false,
             },
         )
         .await;
@@ -709,15 +788,71 @@ mod tests {
                 at: jiff::civil::date(2026, 12, 12).at(9, 0, 0, 0),
                 text: "吃藥".into(),
                 daily: true,
+                assignees: vec![],
+                rotate: false,
             },
         )
         .await;
         assert!(
-            daily.contains("：每天 09:00 吃藥（下一次 12/13（日）09:00）"),
+            daily.contains("：每天 09:00 吃藥\n下一次 12/13（日）09:00\n"),
             "{daily}"
         );
         let list = act(&s, None, Action::ListReminders).await;
-        assert!(list.contains(" 每天 09:00 吃藥"), "{list}");
+        assert!(list.ends_with(" 每天 09:00 吃藥"), "{list}");
+    }
+
+    #[sqlx::test]
+    async fn reminders_mention_people_and_rotate(pool: PgPool) {
+        let s = state(pool);
+        act(&s, Some("Uv"), bind("vicky")).await;
+        let reminder = |daily, assignees: &[&str], rotate| Action::Reminder {
+            at: jiff::civil::date(2026, 12, 12).at(21, 0, 0, 0),
+            text: "幫維妮刷牙".into(),
+            daily,
+            assignees: assignees.iter().map(|a| a.to_string()).collect(),
+            rotate,
+        };
+
+        // Vicky says 「輪流」 without a start: she is today's (12/12, 09:00
+        // now, so tonight's push is hers), Jonathan tomorrow.
+        let set = act(&s, Some("Uv"), reminder(true, &[], true)).await;
+        assert!(
+            set.contains("：每天 21:00 幫維妮刷牙\n下一次 12/12（六）21:00 @Vicky，之後每天輪流\n"),
+            "{set}"
+        );
+        // Naming only who starts still includes everyone.
+        let set = act(&s, Some("Uv"), reminder(true, &["jonathan"], true)).await;
+        assert!(
+            set.contains("下一次 12/12（六）21:00 @Jonathan，之後每天輪流"),
+            "{set}"
+        );
+
+        let set = act(
+            &s,
+            Some("Uv"),
+            reminder(false, &["vicky", "jonathan"], false),
+        )
+        .await;
+        assert!(
+            set.contains("21:00 幫維妮刷牙（@Vicky @Jonathan）\n"),
+            "{set}"
+        );
+
+        let list = act(&s, None, Action::ListReminders).await;
+        assert!(
+            list.contains("每天 21:00 幫維妮刷牙（@Vicky，輪流）"),
+            "{list}"
+        );
+        let today = act(&s, None, Action::Today).await;
+        assert!(
+            today.contains("每天的提醒：\n21:00 幫維妮刷牙（@Vicky，輪流）\n21:00 幫維妮刷牙（@Jonathan，輪流）"),
+            "{today}"
+        );
+
+        assert_eq!(
+            act(&s, Some("Uv"), reminder(true, &["bob"], true)).await,
+            "找不到「bob」，可以提醒的人：jonathan、vicky"
+        );
     }
 
     #[sqlx::test]

@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::domain::conversation::{ChatContext, Turn};
+use crate::domain::identity::Person;
 
 const API_BASE: &str = "https://api.openai.com";
 pub const DEFAULT_MODEL: &str = "gpt-6-luna";
@@ -54,11 +55,16 @@ pub enum Action {
     /// Today's brushing is done.
     Brushed,
     /// Push `text` to the group at local time `at` (business time zone);
-    /// if `daily`, every day at `at`'s time of day.
+    /// if `daily`, every day at `at`'s time of day. `assignees` are person
+    /// slugs to @ (lowercase, deduplicated, possibly unknown), in the order
+    /// said. With `rotate` (daily only) they take turns per day, the first
+    /// today; an incomplete or empty list is filled in by the handler.
     Reminder {
         at: DateTime,
         text: String,
         daily: bool,
+        assignees: Vec<String>,
+        rotate: bool,
     },
     CancelReminder {
         id: i64,
@@ -99,7 +105,8 @@ impl AiClient {
         }
     }
 
-    /// Interprets `text` said by `speaker`, with `context` for follow-ups;
+    /// Interprets `text` said by `speaker` (a display name), one of
+    /// `members` if bound, with `context` for follow-ups;
     /// a quoted bot message is attached to the request itself. The model is told the full local date (with
     /// year and weekday) and zone of `now`, so it can resolve "明天晚上六點"
     /// without guessing; `Action::Reminder` times are in `tz`.
@@ -108,6 +115,7 @@ impl AiClient {
         context: &ChatContext,
         text: &str,
         speaker: &str,
+        members: &[Person],
         now: Timestamp,
         tz: &TimeZone,
     ) -> Result<Action> {
@@ -128,7 +136,7 @@ impl AiClient {
         input.push(json!({"role": "user", "content": request}));
         let body = json!({
             "model": self.model,
-            "instructions": instructions(now, tz),
+            "instructions": instructions(members, now, tz),
             "input": input,
             // Family chat: don't keep it on OpenAI's side.
             "store": false,
@@ -137,7 +145,7 @@ impl AiClient {
                 "type": "json_schema",
                 "name": "hearth_action",
                 "strict": true,
-                "schema": schema(),
+                "schema": schema(members),
             }},
         });
         let res = self
@@ -158,7 +166,12 @@ impl AiClient {
     }
 }
 
-fn instructions(now: Timestamp, tz: &TimeZone) -> String {
+fn instructions(members: &[Person], now: Timestamp, tz: &TimeZone) -> String {
+    let members: Vec<String> = members
+        .iter()
+        .map(|p| format!("{}（{}）", p.slug, p.display_name))
+        .collect();
+    let members = members.join("、");
     let z = now.to_zoned_datetime(tz.clone());
     // %A is the English weekday name; the model handles it fine and it keeps
     // the date unambiguous next to the ISO date.
@@ -168,13 +181,16 @@ fn instructions(now: Timestamp, tz: &TimeZone) -> String {
         "你是家用 LINE bot「hearth」的輸入解析器：判斷使用者**最後一則訊息**要做哪一個動作。\n\
          前面的訊息是群組裡最近和 bot 的對話（user 訊息開頭是說話者名字，assistant 是 bot 的回覆），只用來補足最後一則缺少的資訊（時間、內容、指的是哪一筆、「第二個」對應的編號），不要重做對話中已完成的動作。最後一則若標示「回覆 bot 的「…」」，就是在接那則訊息，優先依它補資訊。\n\
          現在時間（{zone}）：{now_local}。\n\
+         成員（代號（名字））：{members}。\n\
          動作（action）與欄位：\n\
          - today：看今天的輪值、提醒、備忘（例：今天、今天要做什麼）\n\
          - brushed：今天的維妮刷牙做完了（例：刷了、刷好牙了）\n\
          - memo：記一筆沒有時間的待辦事項。text 是內容（例：記一下買飼料）\n\
          - list_memos：列出待辦備忘\n\
          - complete_memo：完成某筆備忘。id 是備忘編號（例：完成 3、#3 做完了）\n\
-         - reminder：在指定時間推播提醒到群組。remind_at 用當地時間 YYYY-MM-DDTHH:MM；text 是要提醒的事，簡短、保留原意。「每天」重複的提醒 daily 填 true，remind_at 填下一次的時間（例：每天早上 8 點提醒吃藥）；其他重複方式（每週、平日、每月…）還不支援，用 clarify 說明只能設單次或每天\n\
+         - reminder：在指定時間推播提醒到群組。remind_at 用當地時間 YYYY-MM-DDTHH:MM；text 是要提醒的事，簡短、保留原意。「每天」重複的提醒 daily 填 true，remind_at 填下一次的時間（例：每天早上 8 點提醒吃藥）；其他重複方式（每週、平日、每月…）還不支援，用 clarify 說明只能設單次或每天。\
+           assignees 是要 @ 的成員代號，照說的順序；「我」是說話者；「我們、大家、兩個人」填所有成員；沒說要提醒誰（例：提醒倒垃圾）填 []。\
+           說「輪流」時 rotate 填 true，assignees 第一位是今天輪到的人（例：輪流，今天我），沒說從誰開始就填 []；只有每天的提醒能輪流，單次提醒說輪流就 clarify\n\
          - list_reminders：列出還沒送出的提醒（含每天的提醒）\n\
          - cancel_reminder：取消提醒（每天的提醒取消後就不再提醒）。id 是提醒編號\n\
          - remember：說話者**明確要求記住**的事實（例：記住維妮對雞肉過敏）。text 寫成完整一句\n\
@@ -186,11 +202,16 @@ fn instructions(now: Timestamp, tz: &TimeZone) -> String {
          - whoami：問自己綁定的是誰\n\
          - help：問能做什麼、怎麼用，或只打招呼\n\
          - clarify：資訊不足、時間不明確（例如只說「晚上」沒說幾點）、時間已過去、要完成或取消卻沒給編號、分不清是待辦還是要記住的事，或不屬於以上任何動作。question 用繁體中文簡短回問或說明能做什麼\n\
-         規則：時間和編號必須來自最後一則訊息或前面對話中明確出現的內容，不要猜；「早上/下午/晚上」沒有明確幾點就 clarify。「我是說…」不是 bind。沒用到的欄位填 null（text 填空字串，daily 填 false）。"
+         規則：時間和編號必須來自最後一則訊息或前面對話中明確出現的內容，不要猜；「早上/下午/晚上」沒有明確幾點就 clarify。「我是說…」不是 bind。沒用到的欄位填 null（text 填空字串，daily、rotate 填 false，assignees 填 []）。"
     )
 }
 
-fn schema() -> Value {
+fn schema(members: &[Person]) -> Value {
+    let slugs: Vec<&str> = members.iter().map(|p| p.slug.as_str()).collect();
+    let mut slug = json!({"type": "string"});
+    if !slugs.is_empty() {
+        slug["enum"] = json!(slugs);
+    }
     json!({
         "type": "object",
         "properties": {
@@ -208,6 +229,15 @@ fn schema() -> Value {
                 "type": "boolean",
                 "description": "Repeat every day at remind_at's time; only for reminder"
             },
+            "assignees": {
+                "type": "array",
+                "items": slug,
+                "description": "Member slugs to mention, only for reminder; [] when unused"
+            },
+            "rotate": {
+                "type": "boolean",
+                "description": "Assignees take turns, one per day; only for daily reminders"
+            },
             "id": {
                 "type": ["integer", "null"],
                 "description": "Memo or reminder number, only for complete_memo / cancel_reminder"
@@ -215,7 +245,7 @@ fn schema() -> Value {
             "text": {"type": "string", "description": "Content, fact, question, forget target or name; empty when unused"},
             "question": {"type": ["string", "null"], "description": "Only for clarify"}
         },
-        "required": ["action", "remind_at", "daily", "id", "text", "question"],
+        "required": ["action", "remind_at", "daily", "assignees", "rotate", "id", "text", "question"],
         "additionalProperties": false
     })
 }
@@ -260,6 +290,10 @@ fn parse_action(json_text: &str) -> Result<Action> {
         // Defaulted so a reply from before the field existed still parses.
         #[serde(default)]
         daily: bool,
+        #[serde(default)]
+        assignees: Vec<String>,
+        #[serde(default)]
+        rotate: bool,
         id: Option<i64>,
         text: String,
         question: Option<String>,
@@ -299,11 +333,25 @@ fn parse_action(json_text: &str) -> Result<Action> {
             .as_deref()
             .map(|s| DateTime::strptime("%Y-%m-%dT%H:%M", s))
         {
-            Some(Ok(at)) if has_text => Action::Reminder {
-                at,
-                text,
-                daily: raw.daily,
+            Some(Ok(_)) if raw.rotate && !raw.daily => Action::Clarify {
+                question: "只有每天的提醒能輪流，單次提醒要 @ 誰呢？".into(),
             },
+            Some(Ok(at)) if has_text => {
+                let mut assignees: Vec<String> = Vec::new();
+                for a in raw.assignees {
+                    let a = a.trim().to_ascii_lowercase();
+                    if !a.is_empty() && !assignees.contains(&a) {
+                        assignees.push(a);
+                    }
+                }
+                Action::Reminder {
+                    at,
+                    text,
+                    daily: raw.daily,
+                    assignees,
+                    rotate: raw.rotate,
+                }
+            }
             _ => unclear(),
         },
         "clarify" => match raw.question.map(|q| q.trim().to_owned()) {
@@ -366,6 +414,18 @@ mod tests {
                 &context,
                 "12/18 晚上六點提醒我帶維妮看醫生",
                 "Jonathan",
+                &[
+                    Person {
+                        id: 1,
+                        slug: "jonathan".into(),
+                        display_name: "Jonathan".into(),
+                    },
+                    Person {
+                        id: 2,
+                        slug: "vicky".into(),
+                        display_name: "Vicky".into(),
+                    },
+                ],
                 "2026-12-11T02:00:00Z".parse().unwrap(),
                 &TimeZone::get("Asia/Taipei").unwrap(),
             )
@@ -376,7 +436,9 @@ mod tests {
             Action::Reminder {
                 at: date(2026, 12, 18).at(18, 0, 0, 0),
                 text: "帶維妮看醫生".into(),
-                daily: false
+                daily: false,
+                assignees: vec![],
+                rotate: false,
             }
         );
 
@@ -399,6 +461,17 @@ mod tests {
         assert!(
             instructions.contains("現在時間（Asia/Taipei）：2026-12-11 Friday 10:00"),
             "year, weekday and zone must reach the model: {instructions}"
+        );
+        assert!(instructions.contains("jonathan（Jonathan）、vicky（Vicky）"));
+        let schema = &req["text"]["format"]["schema"];
+        assert_eq!(
+            schema["properties"]["assignees"]["items"]["enum"],
+            json!(["jonathan", "vicky"])
+        );
+        assert_eq!(
+            schema["required"].as_array().unwrap().len(),
+            schema["properties"].as_object().unwrap().len(),
+            "strict mode needs every property required"
         );
     }
 
@@ -437,13 +510,26 @@ mod tests {
         assert_eq!(
             p(
                 json!({"action": "reminder", "remind_at": "2026-12-12T08:00", "daily": true,
+                     "assignees": ["Vicky", "jonathan", "vicky"], "rotate": true,
                      "id": null, "text": "吃藥", "question": null})
             ),
             Action::Reminder {
                 at: date(2026, 12, 12).at(8, 0, 0, 0),
                 text: "吃藥".into(),
-                daily: true
+                daily: true,
+                assignees: vec!["vicky".into(), "jonathan".into()],
+                rotate: true,
             }
+        );
+        assert!(
+            matches!(
+                p(
+                    json!({"action": "reminder", "remind_at": "2026-12-12T08:00", "daily": false,
+                         "assignees": [], "rotate": true, "id": null, "text": "吃藥", "question": null})
+                ),
+                Action::Clarify { .. }
+            ),
+            "a one-off can't rotate"
         );
         assert_eq!(
             p(raw("cancel_reminder", "", Some(5), None)),

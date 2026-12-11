@@ -31,7 +31,7 @@ pub enum Message {
         contents: serde_json::Value,
     },
     /// Text with `{key}` placeholders substituted by mentions (group chats
-    /// only). Literal braces must be doubled; see [`Message::mention_prefixed`].
+    /// only). Literal braces must be doubled; see [`Message::addressed`].
     TextV2 {
         text: String,
         substitution: serde_json::Value,
@@ -51,14 +51,35 @@ impl Message {
         }
     }
 
-    /// `@someone <text>`, where the mention notifies `user_id`.
-    pub fn mention_prefixed(user_id: &str, text: &str) -> Self {
-        let escaped = text.replace('{', "{{").replace('}', "}}");
+    /// `text` addressed to people, in order. Each is `(LINE user id, name)`:
+    /// with an account it becomes a mention that notifies them, without one
+    /// (not bound yet) just their name. No one addressed: plain text.
+    pub fn addressed(to: &[(Option<&str>, &str)], text: &str) -> Self {
+        if to.iter().all(|(uid, _)| uid.is_none()) {
+            let mut out: String = to.iter().map(|(_, name)| format!("{name} ")).collect();
+            out.push_str(text);
+            return Message::text(out);
+        }
+        // textV2 placeholders are `{key}`; literal braces must be doubled.
+        let escape = |s: &str| s.replace('{', "{{").replace('}', "}}");
+        let mut out = String::new();
+        let mut substitution = serde_json::Map::new();
+        for (i, (uid, name)) in to.iter().enumerate() {
+            match uid {
+                Some(uid) => {
+                    out.push_str(&format!("{{p{i}}} "));
+                    substitution.insert(
+                        format!("p{i}"),
+                        json!({"type": "mention", "mentionee": {"type": "user", "userId": uid}}),
+                    );
+                }
+                None => out.push_str(&format!("{} ", escape(name))),
+            }
+        }
+        out.push_str(&escape(text));
         Message::TextV2 {
-            text: format!("{{who}} {escaped}"),
-            substitution: json!({
-                "who": {"type": "mention", "mentionee": {"type": "user", "userId": user_id}}
-            }),
+            text: out,
+            substitution: substitution.into(),
         }
     }
 }
@@ -332,16 +353,21 @@ mod tests {
     }
 
     #[test]
-    fn mention_message_escapes_braces() {
-        let m = Message::mention_prefixed("U1", "提醒 {x}");
+    fn addressed_mentions_bound_names_unbound_and_escapes_braces() {
+        let m = Message::addressed(&[(Some("U1"), "Jonathan"), (None, "Vicky{")], "提醒 {x}");
         assert_eq!(
             serde_json::to_value(m).unwrap(),
             json!({
                 "type": "textV2",
-                "text": "{who} 提醒 {{x}}",
-                "substitution": {"who": {"type": "mention", "mentionee": {"type": "user", "userId": "U1"}}}
+                "text": "{p0} Vicky{{ 提醒 {{x}}",
+                "substitution": {"p0": {"type": "mention", "mentionee": {"type": "user", "userId": "U1"}}}
             })
         );
+        assert_eq!(
+            Message::addressed(&[(None, "Vicky")], "提醒 {x}"),
+            Message::text("Vicky 提醒 {x}")
+        );
+        assert_eq!(Message::addressed(&[], "提醒"), Message::text("提醒"));
     }
 
     #[test]

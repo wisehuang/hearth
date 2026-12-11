@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "DELETE FROM daily_reminders WHERE id = $1 RETURNING id, next_fire_at, text",
+  "query": "SELECT id, slug, display_name FROM persons ORDER BY rota_order",
   "describe": {
     "columns": [
       {
@@ -9,38 +9,36 @@
         "type_info": "Int8",
         "origin": {
           "Table": {
-            "table": "daily_reminders",
+            "table": "persons",
             "name": "id"
           }
         }
       },
       {
         "ordinal": 1,
-        "name": "next_fire_at",
-        "type_info": "Timestamptz",
+        "name": "slug",
+        "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "daily_reminders",
-            "name": "next_fire_at"
+            "table": "persons",
+            "name": "slug"
           }
         }
       },
       {
         "ordinal": 2,
-        "name": "text",
+        "name": "display_name",
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "daily_reminders",
-            "name": "text"
+            "table": "persons",
+            "name": "display_name"
           }
         }
       }
     ],
     "parameters": {
-      "Left": [
-        "Int8"
-      ]
+      "Left": []
     },
     "nullable": [
       false,
@@ -48,5 +46,5 @@
       false
     ]
   },
-  "hash": "36a1976553f04bc13e62174b04b7111ed7aa2ad3ba9cb61d0dc67385d412446a"
+  "hash": "712a6c6891d7653a316b65fe886d7c4b0d9cd3a8d73f11547aaaeec2a4f07cf1"
 }
