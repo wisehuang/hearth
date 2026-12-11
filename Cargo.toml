@@ -1,0 +1,29 @@
+[package]
+name = "hearth"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[dependencies]
+anyhow = "1.0.105"
+axum = "0.8.9"
+base64 = "0.23.1"
+dotenvy = "0.15.7"
+hmac = "0.13.0"
+jiff = { version = "1.1.1", features = ["tzdb-bundle-always"] }
+reqwest = { version = "0.13.5", features = ["json"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+sqlx = { version = "0.9.1", features = ["postgres", "runtime-tokio", "sqlx-toml", "tls-rustls-aws-lc-rs"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
+uuid = { version = "1.29.3", features = ["v4"] }
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+tower = { version = "0.5.3", features = ["util"] }
+wiremock = "0.6.5"

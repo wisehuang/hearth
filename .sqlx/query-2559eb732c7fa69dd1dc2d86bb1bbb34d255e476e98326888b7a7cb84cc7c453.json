@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO line_accounts (line_user_id, bind_prompted_at) VALUES ($1, now())\n         ON CONFLICT (line_user_id) DO UPDATE SET bind_prompted_at = now()\n             WHERE line_accounts.person_id IS NULL AND line_accounts.bind_prompted_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2559eb732c7fa69dd1dc2d86bb1bbb34d255e476e98326888b7a7cb84cc7c453"
+}

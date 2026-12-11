@@ -1,0 +1,4 @@
+[toolchain]
+# Keep in sync with the Dockerfile builder image and Cargo.toml rust-version.
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]

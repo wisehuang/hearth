@@ -1,0 +1,154 @@
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use hearth::AppState;
+use hearth::line::client::LineClient;
+use hmac::{Hmac, KeyInit, Mac};
+use http_body_util::BodyExt;
+use serde_json::json;
+use sha2::Sha256;
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use tower::ServiceExt;
+use wiremock::matchers::{body_json, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+// Same independently computed vector as the unit test in line::webhook:
+// printf '%s' '{"destination":"x","events":[]}' | openssl dgst -sha256 -hmac testsecret -binary | base64
+const SECRET: &str = "testsecret";
+const EMPTY_BODY: &str = r#"{"destination":"x","events":[]}"#;
+const EMPTY_SIG: &str = "F22xU+8jdsLs6heg7RxaQbsNI8aOZvqc6tBlWZ865xE=";
+
+fn state(db: PgPool, allowed_group_id: Option<&str>, line_base_url: &str) -> Arc<AppState> {
+    Arc::new(AppState {
+        channel_secret: SECRET.into(),
+        allowed_group_id: allowed_group_id.map(Into::into),
+        db,
+        line: LineClient::with_base_url("tok".into(), line_base_url.into()),
+        tasks: Default::default(),
+    })
+}
+
+/// A pool pointing at a closed port, for requests that must not need the DB.
+fn unreachable_db() -> PgPool {
+    PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_millis(500))
+        .connect_lazy("postgres://postgres@127.0.0.1:1/none")
+        .unwrap()
+}
+
+fn app_with(db: PgPool) -> Router {
+    hearth::app(state(db, Some("C1"), "http://127.0.0.1:1"))
+}
+
+fn app() -> Router {
+    app_with(unreachable_db())
+}
+
+fn sign(body: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
+    mac.update(body.as_bytes());
+    STANDARD.encode(mac.finalize().into_bytes())
+}
+
+fn callback(body: &str, signature: Option<&str>) -> Request<Body> {
+    let mut req = Request::post("/callback").header("content-type", "application/json");
+    if let Some(sig) = signature {
+        req = req.header("x-line-signature", sig);
+    }
+    req.body(Body::from(body.to_owned())).unwrap()
+}
+
+#[sqlx::test]
+async fn healthz_ok_when_db_reachable(pool: PgPool) {
+    let res = app_with(pool)
+        .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"ok");
+}
+
+#[tokio::test]
+async fn healthz_503_when_db_unreachable() {
+    let res = app()
+        .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn unknown_route_is_404() {
+    let res = app()
+        .oneshot(Request::get("/nope").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn callback_accepts_signed_empty_batch() {
+    // Spec: LINE may POST a body with no events to confirm communication; must 200.
+    let res = app()
+        .oneshot(callback(EMPTY_BODY, Some(EMPTY_SIG)))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn callback_rejects_missing_or_bad_signature() {
+    let res = app().oneshot(callback(EMPTY_BODY, None)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    let tampered = EMPTY_BODY.replace('x', "y");
+    let res = app()
+        .oneshot(callback(&tampered, Some(EMPTY_SIG)))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn sign_helper_matches_reference_vector() {
+    assert_eq!(sign(EMPTY_BODY), EMPTY_SIG);
+}
+
+#[tokio::test]
+async fn pairing_mode_replies_with_group_id_on_join() {
+    let line = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v2/bot/message/reply"))
+        .and(body_json(json!({
+            "replyToken": "rt",
+            "messages": [{"type": "text", "text": "請把此 ID 設為 ALLOWED_GROUP_ID：\nCnew"}]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"sentMessages": []})))
+        .expect(1)
+        .mount(&line)
+        .await;
+
+    // Pairing mode never touches the DB.
+    let state = state(unreachable_db(), None, &line.uri());
+    let body = json!({"destination": "x", "events": [{
+        "type": "join", "webhookEventId": "e1", "replyToken": "rt",
+        "source": {"type": "group", "groupId": "Cnew"}
+    }]})
+    .to_string();
+    let res = hearth::app(state.clone())
+        .oneshot(callback(&body, Some(&sign(&body))))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Same drain as shutdown: wait for the background dispatch to finish.
+    state.tasks.close();
+    state.tasks.wait().await;
+    // `expect(1)` is verified when `line` drops.
+}

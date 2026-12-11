@@ -1,0 +1,78 @@
+use anyhow::{Context, Result};
+use std::sync::Arc;
+use std::time::Duration;
+
+use hearth::AppState;
+use hearth::config::Config;
+use tokio::net::TcpListener;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio_util::task::TaskTracker;
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    // Local development only; on Railway the file is absent. A malformed .env
+    // must fail loudly rather than silently boot into pairing mode.
+    if let Err(e) = dotenvy::dotenv()
+        && !e.not_found()
+    {
+        return Err(e).context("load .env");
+    }
+
+    tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let config = Config::from_env()?;
+    tracing::info!(
+        port = config.port,
+        tz = config.tz.iana_name(),
+        pairing_mode = config.allowed_group_id.is_none(),
+        "starting hearth"
+    );
+
+    let db = hearth::db::connect(&config.database_url).await?;
+    hearth::domain::identity::apply_overrides(&db, &config.account_overrides).await?;
+
+    // Railway routes to 0.0.0.0:$PORT.
+    let listener = TcpListener::bind(("0.0.0.0", config.port))
+        .await
+        .with_context(|| format!("bind 0.0.0.0:{}", config.port))?;
+    let state = Arc::new(AppState {
+        channel_secret: config.channel_secret,
+        allowed_group_id: config.allowed_group_id,
+        db,
+        line: hearth::line::client::LineClient::new(config.channel_access_token),
+        tasks: TaskTracker::new(),
+    });
+    axum::serve(listener, hearth::app(state.clone()))
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    // Events already acknowledged with 200 won't be redelivered: finish them.
+    // Bounded so a stuck task can't hang the deploy.
+    state.tasks.close();
+    if tokio::time::timeout(Duration::from_secs(10), state.tasks.wait())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            pending = state.tasks.len(),
+            "shutdown: abandoning unfinished event tasks"
+        );
+    }
+    tracing::info!("shut down");
+    Ok(())
+}
+
+/// Railway stops containers with SIGTERM; Ctrl-C covers local runs.
+async fn shutdown_signal() {
+    let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+}

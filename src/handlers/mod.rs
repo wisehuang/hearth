@@ -1,0 +1,171 @@
+//! Webhook entry point and event dispatch.
+
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+
+use crate::AppState;
+use crate::line::client::Message;
+use crate::line::webhook::{Event, EventKind, Payload, Source, verify_signature};
+
+/// `POST /callback`. Verifies the signature on the raw body, then answers 200
+/// immediately and processes events in the background (tracked, so shutdown
+/// waits for them), so LINE never times out waiting on our DB or API calls.
+pub async fn callback(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> StatusCode {
+    let Some(signature) = headers
+        .get("x-line-signature")
+        .and_then(|v| v.to_str().ok())
+    else {
+        tracing::warn!("webhook without x-line-signature");
+        return StatusCode::BAD_REQUEST;
+    };
+    if !verify_signature(&state.channel_secret, &body, signature) {
+        tracing::warn!("webhook signature mismatch");
+        return StatusCode::BAD_REQUEST;
+    }
+
+    // A correctly signed body that we can't parse won't parse on redelivery
+    // either, so acknowledge it rather than invite retries.
+    let payload: Payload = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(err) => {
+            tracing::error!(error = %err, "signed webhook body is not valid JSON");
+            return StatusCode::OK;
+        }
+    };
+    let events = Event::parse_all(payload.events);
+    if !events.is_empty() {
+        state.tasks.spawn(dispatch(state.clone(), events));
+    }
+    StatusCode::OK
+}
+
+async fn dispatch(state: Arc<AppState>, events: Vec<Event>) {
+    for event in events {
+        match route(&event, state.allowed_group_id.as_deref()) {
+            Route::Handle => {
+                match crate::db::first_delivery(&state.db, &event.webhook_event_id).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::info!(event_id = %event.webhook_event_id, "skipping redelivered event");
+                        continue;
+                    }
+                    // Fail closed: without dedupe a redelivery could double-apply
+                    // a command (e.g. a memo saved twice).
+                    Err(err) => {
+                        tracing::error!(error = %err, event_id = %event.webhook_event_id, "dedupe check failed; dropping event");
+                        continue;
+                    }
+                }
+                // Commands, postbacks and identity binding arrive in later steps.
+                tracing::info!(event_id = %event.webhook_event_id, kind = ?event.kind, "accepted event");
+            }
+            Route::Pair { group_id } => {
+                // The log line is the fallback if the reply fails.
+                tracing::warn!(%group_id, "pairing mode: set ALLOWED_GROUP_ID to this group id");
+                if let Some(token) = &event.reply_token {
+                    let text = format!("請把此 ID 設為 ALLOWED_GROUP_ID：\n{group_id}");
+                    if let Err(err) = state.line.reply(token, &[Message::text(text)]).await {
+                        tracing::error!(error = %err, "pairing reply failed");
+                    }
+                }
+            }
+            Route::Ignore => {
+                tracing::debug!(event_id = %event.webhook_event_id, "ignored event");
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Route {
+    Handle,
+    Pair { group_id: String },
+    Ignore,
+}
+
+/// Single-group allow-list. With no group configured (pairing mode) the only
+/// thing we act on is being invited into a group, to reveal its id.
+fn route(event: &Event, allowed_group_id: Option<&str>) -> Route {
+    let Source::Group { group_id, .. } = &event.source else {
+        return Route::Ignore;
+    };
+    match allowed_group_id {
+        Some(allowed) if allowed == group_id => Route::Handle,
+        Some(_) => Route::Ignore,
+        None if event.kind == EventKind::Join => Route::Pair {
+            group_id: group_id.clone(),
+        },
+        None => Route::Ignore,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(source: Source, kind: EventKind) -> Event {
+        Event {
+            webhook_event_id: "id".into(),
+            source,
+            reply_token: Some("rt".into()),
+            kind,
+        }
+    }
+
+    fn group(id: &str) -> Source {
+        Source::Group {
+            group_id: id.into(),
+            user_id: Some("U1".into()),
+        }
+    }
+
+    #[test]
+    fn allowed_group_is_handled_others_ignored() {
+        let allowed = Some("C1");
+        assert_eq!(
+            route(&event(group("C1"), EventKind::Join), allowed),
+            Route::Handle
+        );
+        assert_eq!(
+            route(&event(group("C2"), EventKind::Join), allowed),
+            Route::Ignore
+        );
+        let dm = Source::User {
+            user_id: "U1".into(),
+        };
+        assert_eq!(route(&event(dm, EventKind::Other), allowed), Route::Ignore);
+        let room = Source::Room {
+            room_id: "C1".into(),
+            user_id: None,
+        };
+        assert_eq!(
+            route(&event(room, EventKind::Other), allowed),
+            Route::Ignore
+        );
+    }
+
+    #[test]
+    fn pairing_mode_only_reacts_to_join() {
+        assert_eq!(
+            route(&event(group("C9"), EventKind::Join), None),
+            Route::Pair {
+                group_id: "C9".into()
+            }
+        );
+        assert_eq!(
+            route(&event(group("C9"), EventKind::Other), None),
+            Route::Ignore
+        );
+        let dm = Source::User {
+            user_id: "U1".into(),
+        };
+        assert_eq!(route(&event(dm, EventKind::Join), None), Route::Ignore);
+    }
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE persons p SET primary_line_user_id = (\n             SELECT la.line_user_id FROM line_accounts la\n             WHERE la.person_id = p.id\n             ORDER BY (la.line_user_id IS NOT DISTINCT FROM p.primary_line_user_id) DESC,\n                      la.bound_at, la.line_user_id\n             LIMIT 1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "8e6ecf7b9d973303c5f80a93fe13d3044036909f6b80c6414af7027c649f8ec6"
+}
