@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
 use crate::domain::chores::{self, local_date};
+use crate::domain::conversation;
 use crate::domain::quota::{self, Gate};
 use crate::line::client::Message;
 
@@ -77,6 +78,7 @@ pub async fn tick(state: &AppState, now: Timestamp) -> Result<()> {
     )
     .execute(&state.db)
     .await?;
+    conversation::prune(&state.db, now).await?;
     Ok(())
 }
 
@@ -215,9 +217,21 @@ async fn deliver_due(state: &AppState, now: Timestamp) -> Result<()> {
             .push(group_id, &[payload.message()], row.retry_key)
             .await
         {
-            Ok(()) => {
+            Ok(ids) => {
                 if record_sent(pool, row.id, &row.kind, recipients, now).await? {
                     tracing::info!(id = row.id, kind = %row.kind, recipients, "push sent");
+                    // Context for the AI, and lets a reply quoting this push
+                    // reach the bot. Already sent, so a failure here is only logged.
+                    if let Err(err) = conversation::record_bot(
+                        pool,
+                        now,
+                        &payload.text,
+                        ids.first().map(String::as_str),
+                    )
+                    .await
+                    {
+                        tracing::warn!(error = %err, id = row.id, "recording pushed message failed");
+                    }
                 }
             }
             // Keep the claim: after the lease the same retry key is reused.

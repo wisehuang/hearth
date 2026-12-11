@@ -10,6 +10,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 
 use crate::AppState;
+use crate::domain::conversation;
 use crate::line::client::Message;
 use crate::line::webhook::{
     Event, EventKind, Message as InboundMessage, Payload, Source, verify_signature,
@@ -87,9 +88,10 @@ async fn dispatch(state: Arc<AppState>, events: Vec<Event>) {
     }
 }
 
-/// One event from the allowed group. Text addressed to the bot ("hearth …"
-/// or @-mention) goes to the AI, which picks the action; anything else is
-/// chat and stays local. Postbacks are 「今天」 button taps.
+/// One event from the allowed group. Text addressed to the bot ("hearth …",
+/// @-mention, or a reply quoting a bot message) goes to the AI, which picks
+/// the action; anything else is chat and stays local. Postbacks are 「今天」
+/// button taps. Every reply is recorded as conversation context.
 async fn handle(state: &AppState, event: &Event) {
     let user_id = match &event.source {
         Source::Group { user_id, .. } => user_id.as_deref(),
@@ -101,13 +103,28 @@ async fn handle(state: &AppState, event: &Event) {
             .await
             .map(|r| r.map(Message::text)),
         EventKind::Message {
-            message: message @ InboundMessage::Text { text, .. },
-        } => match assistant::trigger(text, message.mentions_bot()) {
-            Some(request) => assistant::respond(state, user_id, request, now)
-                .await
-                .map(Some),
-            None => Ok(commands::bind_prompt_once(state, user_id).await),
-        },
+            message:
+                message @ InboundMessage::Text {
+                    text,
+                    quoted_message_id,
+                    ..
+                },
+        } => {
+            let quoted = quoted_message_id.as_deref();
+            let request = match assistant::trigger(text, message.mentions_bot()) {
+                Some(request) => Some(request),
+                None => match quoted {
+                    Some(q) if quotes_bot(state, q).await => Some(text.trim()),
+                    _ => None,
+                },
+            };
+            match request {
+                Some(request) => assistant::respond(state, user_id, request, quoted, now)
+                    .await
+                    .map(Some),
+                None => Ok(commands::bind_prompt_once(state, user_id).await),
+            }
+        }
         _ => {
             tracing::debug!(event_id = %event.webhook_event_id, kind = ?event.kind, "no handler for event");
             return;
@@ -124,9 +141,30 @@ async fn handle(state: &AppState, event: &Event) {
     let Some(token) = &event.reply_token else {
         return;
     };
-    if let Err(err) = state.line.reply(token, &[reply]).await {
-        tracing::error!(error = %err, event_id = %event.webhook_event_id, "reply failed");
+    match state.line.reply(token, std::slice::from_ref(&reply)).await {
+        Ok(ids) => {
+            let at = jiff::Timestamp::now();
+            let id = ids.first().map(String::as_str);
+            if let Err(err) = conversation::record_bot(&state.db, at, reply.plain_text(), id).await
+            {
+                tracing::warn!(error = %err, "recording reply failed");
+            }
+        }
+        Err(err) => {
+            tracing::error!(error = %err, event_id = %event.webhook_event_id, "reply failed");
+        }
     }
+}
+
+/// Whether `quoted` is a message the bot sent. A DB error counts as no:
+/// the message is then treated as chat and stays silent.
+async fn quotes_bot(state: &AppState, quoted: &str) -> bool {
+    conversation::is_bot_message(&state.db, quoted)
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "quoted message lookup failed");
+            false
+        })
 }
 
 #[derive(Debug, PartialEq)]

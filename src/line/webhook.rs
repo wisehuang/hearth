@@ -85,6 +85,9 @@ pub enum Message {
         /// Present when the text mentions someone; `isSelf` marks the bot.
         #[serde(default)]
         mention: Option<Mention>,
+        /// Set when the message quotes (replies to) an earlier message.
+        #[serde(default, rename = "quotedMessageId")]
+        quoted_message_id: Option<String>,
     },
     #[serde(other)]
     Other,
@@ -196,6 +199,7 @@ mod tests {
                 message: Message::Text {
                     text: "今天".into(),
                     mention: None,
+                    quoted_message_id: None,
                 }
             }
         );
@@ -261,6 +265,17 @@ mod tests {
         }))
         .unwrap();
         assert!(!other.mentions_bot());
+    }
+
+    #[test]
+    fn parses_quoted_message_id() {
+        let m: Message = serde_json::from_value(json!({
+            "type": "text", "id": "2", "text": "好，七點", "quotedMessageId": "468789577898262530"
+        }))
+        .unwrap();
+        assert!(
+            matches!(m, Message::Text { quoted_message_id: Some(ref q), .. } if q == "468789577898262530")
+        );
     }
 
     #[test]

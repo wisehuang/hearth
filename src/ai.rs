@@ -16,6 +16,8 @@ use jiff::tz::TimeZone;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::domain::conversation::{ChatContext, Turn};
+
 const API_BASE: &str = "https://api.openai.com";
 pub const DEFAULT_MODEL: &str = "gpt-6-luna";
 
@@ -95,20 +97,37 @@ impl AiClient {
         }
     }
 
-    /// Interprets `text` said by `speaker`. The model is told the full local
-    /// date (with year and weekday) and zone of `now`, so it can resolve
-    /// "明天晚上六點" without guessing; `Action::Reminder` times are in `tz`.
+    /// Interprets `text` said by `speaker`, with `context` for follow-ups;
+    /// a quoted bot message is attached to the request itself. The model is told the full local date (with
+    /// year and weekday) and zone of `now`, so it can resolve "明天晚上六點"
+    /// without guessing; `Action::Reminder` times are in `tz`.
     pub async fn interpret(
         &self,
+        context: &ChatContext,
         text: &str,
         speaker: &str,
         now: Timestamp,
         tz: &TimeZone,
     ) -> Result<Action> {
+        let mut input: Vec<Value> = context
+            .turns
+            .iter()
+            .map(|t| match t {
+                Turn::User { speaker, text } => {
+                    json!({"role": "user", "content": format!("{speaker}：{text}")})
+                }
+                Turn::Bot { text } => json!({"role": "assistant", "content": text}),
+            })
+            .collect();
+        let request = match &context.quoted {
+            Some(q) => format!("{speaker}（回覆 bot 的「{q}」）：{text}"),
+            None => format!("{speaker}：{text}"),
+        };
+        input.push(json!({"role": "user", "content": request}));
         let body = json!({
             "model": self.model,
             "instructions": instructions(now, tz),
-            "input": format!("{speaker}：{text}"),
+            "input": input,
             // Family chat: don't keep it on OpenAI's side.
             "store": false,
             "reasoning": {"effort": "low"},
@@ -144,7 +163,8 @@ fn instructions(now: Timestamp, tz: &TimeZone) -> String {
     let now_local = z.strftime("%Y-%m-%d %A %H:%M");
     let zone = tz.iana_name().unwrap_or("local time");
     format!(
-        "你是家用 LINE bot「hearth」的輸入解析器：使用者對 bot 說了一句話，你只負責判斷要做哪一個動作。\n\
+        "你是家用 LINE bot「hearth」的輸入解析器：判斷使用者**最後一則訊息**要做哪一個動作。\n\
+         前面的訊息是群組裡最近和 bot 的對話（user 訊息開頭是說話者名字，assistant 是 bot 的回覆），只用來補足最後一則缺少的資訊（時間、內容、指的是哪一筆、「第二個」對應的編號），不要重做對話中已完成的動作。最後一則若標示「回覆 bot 的「…」」，就是在接那則訊息，優先依它補資訊。\n\
          現在時間（{zone}）：{now_local}。\n\
          動作（action）與欄位：\n\
          - today：看今天的輪值、提醒、備忘（例：今天、今天要做什麼）\n\
@@ -164,7 +184,7 @@ fn instructions(now: Timestamp, tz: &TimeZone) -> String {
          - whoami：問自己綁定的是誰\n\
          - help：問能做什麼、怎麼用，或只打招呼\n\
          - clarify：資訊不足、時間不明確（例如只說「晚上」沒說幾點）、時間已過去、要完成或取消卻沒給編號、分不清是待辦還是要記住的事，或不屬於以上任何動作。question 用繁體中文簡短回問或說明能做什麼\n\
-         規則：不要猜測時間或編號；「早上/下午/晚上」沒有明確幾點就 clarify。「我是說…」不是 bind。沒用到的欄位填 null（text 填空字串）。"
+         規則：時間和編號必須來自最後一則訊息或前面對話中明確出現的內容，不要猜；「早上/下午/晚上」沒有明確幾點就 clarify。「我是說…」不是 bind。沒用到的欄位填 null（text 填空字串）。"
     )
 }
 
@@ -316,8 +336,21 @@ mod tests {
             .mount(&server)
             .await;
         let ai = AiClient::with_base_url("sk-test".into(), DEFAULT_MODEL.into(), server.uri());
+        let context = ChatContext {
+            turns: vec![
+                Turn::User {
+                    speaker: "Vicky".into(),
+                    text: "今天".into(),
+                },
+                Turn::Bot {
+                    text: "今天 12/11（五）".into(),
+                },
+            ],
+            quoted: Some("要提醒什麼？".into()),
+        };
         let action = ai
             .interpret(
+                &context,
                 "12/18 晚上六點提醒我帶維妮看醫生",
                 "Jonathan",
                 "2026-12-11T02:00:00Z".parse().unwrap(),
@@ -337,7 +370,15 @@ mod tests {
             serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
         assert_eq!(req["model"], "gpt-6-luna");
         assert_eq!(req["store"], false);
-        assert_eq!(req["input"], "Jonathan：12/18 晚上六點提醒我帶維妮看醫生");
+        assert_eq!(
+            req["input"],
+            json!([
+                {"role": "user", "content": "Vicky：今天"},
+                {"role": "assistant", "content": "今天 12/11（五）"},
+                {"role": "user", "content": "Jonathan（回覆 bot 的「要提醒什麼？」）：12/18 晚上六點提醒我帶維妮看醫生"}
+            ]),
+            "history first, the request last"
+        );
         assert_eq!(req["text"]["format"]["strict"], true);
         assert_eq!(req["text"]["format"]["type"], "json_schema");
         let instructions = req["instructions"].as_str().unwrap();

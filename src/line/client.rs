@@ -43,6 +43,14 @@ impl Message {
         Message::Text { text: text.into() }
     }
 
+    /// What the message says, as plain text (a Flex message's altText).
+    pub fn plain_text(&self) -> &str {
+        match self {
+            Message::Text { text } | Message::TextV2 { text, .. } => text,
+            Message::Flex { alt_text, .. } => alt_text,
+        }
+    }
+
     /// `@someone <text>`, where the mention notifies `user_id`.
     pub fn mention_prefixed(user_id: &str, text: &str) -> Self {
         let escaped = text.replace('{', "{{").replace('}', "}}");
@@ -97,12 +105,18 @@ impl LineClient {
     }
 
     /// Reply with a webhook's reply token. Free, single-use, and only valid
-    /// shortly after the event, so callers should reply promptly.
-    pub async fn reply(&self, reply_token: &str, messages: &[Message]) -> Result<(), LineError> {
+    /// shortly after the event, so callers should reply promptly. Returns
+    /// the sent message ids (see [`sent_ids`]).
+    pub async fn reply(
+        &self,
+        reply_token: &str,
+        messages: &[Message],
+    ) -> Result<Vec<String>, LineError> {
         let body = json!({ "replyToken": reply_token, "messages": messages });
-        self.send(self.post("/v2/bot/message/reply").json(&body))
-            .await
-            .map(drop)
+        let res = self
+            .send(self.post("/v2/bot/message/reply").json(&body))
+            .await?;
+        Ok(sent_ids(res).await)
     }
 
     /// Push to a user/group. Consumes quota (per recipient in a group).
@@ -110,23 +124,23 @@ impl LineClient {
     /// `retry_key` makes retries safe: LINE executes a request with a given
     /// key at most once (keys live 24h). Reuse the same key, recipient and
     /// messages when retrying. A 409 means an earlier attempt with this key
-    /// was already accepted, so it is reported as success.
+    /// was already accepted, so it is reported as success (with no ids).
     pub async fn push(
         &self,
         to: &str,
         messages: &[Message],
         retry_key: Uuid,
-    ) -> Result<(), LineError> {
+    ) -> Result<Vec<String>, LineError> {
         let body = json!({ "to": to, "messages": messages });
         let req = self
             .post("/v2/bot/message/push")
             .header("X-Line-Retry-Key", retry_key.to_string())
             .json(&body);
         match self.send(req).await {
-            Ok(_) => Ok(()),
+            Ok(res) => Ok(sent_ids(res).await),
             Err(LineError::Status { status, .. }) if status == reqwest::StatusCode::CONFLICT => {
                 tracing::info!(%retry_key, "push already accepted earlier (409)");
-                Ok(())
+                Ok(Vec::new())
             }
             Err(e) => Err(e),
         }
@@ -190,6 +204,24 @@ impl LineClient {
     }
 }
 
+/// Ids from a successful send's `sentMessages`. Best-effort: the message
+/// already went out, so an unreadable body yields no ids, never an error.
+/// The reference types `id` as a number but its example shows a string, so
+/// both are accepted.
+async fn sent_ids(res: reqwest::Response) -> Vec<String> {
+    let body: serde_json::Value = res.json().await.unwrap_or_default();
+    body["sentMessages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| match &m["id"] {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,11 +244,42 @@ mod tests {
                 "replyToken": "rt",
                 "messages": [{"type": "text", "text": "hi"}]
             })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"sentMessages": []})))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"sentMessages": [
+                    {"id": "461230966842064897", "quoteToken": "q"}
+                ]})),
+            )
             .expect(1)
             .mount(&server)
             .await;
-        client.reply("rt", &[Message::text("hi")]).await.unwrap();
+        assert_eq!(
+            client.reply("rt", &[Message::text("hi")]).await.unwrap(),
+            ["461230966842064897"]
+        );
+    }
+
+    #[tokio::test]
+    async fn sent_ids_accept_numbers_and_tolerate_odd_bodies() {
+        let (server, client) = client().await;
+        Mock::given(path("/v2/bot/message/reply"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"sentMessages": [{"id": 42}]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/v2/bot/message/push"))
+            .respond_with(ResponseTemplate::new(200)) // no body at all
+            .mount(&server)
+            .await;
+        assert_eq!(client.reply("rt", &[]).await.unwrap(), ["42"]);
+        assert!(
+            client
+                .push("C1", &[], Uuid::new_v4())
+                .await
+                .unwrap()
+                .is_empty(),
+            "a send that succeeded stays a success"
+        );
     }
 
     #[tokio::test]

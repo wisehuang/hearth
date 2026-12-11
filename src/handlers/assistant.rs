@@ -1,14 +1,16 @@
-//! Messages addressed to the bot ("hearth …" or an @-mention): the AI picks
-//! one action and [`commands::run`] carries it out, so the reply confirms
-//! what was understood (a misreading is visible at once and can be undone).
-//! There are no fixed command words; plain chat never reaches the AI.
+//! Messages addressed to the bot ("hearth …", an @-mention, or a reply
+//! quoting a bot message): the AI picks one action, with the recent
+//! conversation as context, and [`commands::run`] carries it out, so the
+//! reply confirms what was understood (a misreading is visible at once and
+//! can be undone). There are no fixed command words; plain chat never
+//! reaches the AI.
 
 use anyhow::Result;
 use jiff::Timestamp;
 
 use crate::AppState;
 use crate::ai::Action;
-use crate::domain::identity;
+use crate::domain::{conversation, identity};
 use crate::handlers::commands;
 use crate::line::client::Message;
 
@@ -31,10 +33,13 @@ pub fn trigger(text: &str, mentions_bot: bool) -> Option<&str> {
 }
 
 /// The reply to an addressed `request` (the text after the trigger).
+/// `quoted` is the LINE id of the message it replies to, if any, so that
+/// message is in the context even when it is old.
 pub async fn respond(
     state: &AppState,
     user_id: Option<&str>,
     request: &str,
+    quoted: Option<&str>,
     now: Timestamp,
 ) -> Result<Message> {
     if request.trim().is_empty() {
@@ -51,9 +56,16 @@ pub async fn respond(
         None => None,
     };
     let speaker = speaker.as_deref().unwrap_or("（尚未綁定的成員）");
-    let action = match ai.interpret(request, speaker, now, &state.tz).await {
+    // Loaded before recording this request, so it isn't in its own context.
+    let context = conversation::context(&state.db, now, quoted).await?;
+    conversation::record_user(&state.db, now, speaker, request).await?;
+    let action = match ai
+        .interpret(&context, request, speaker, now, &state.tz)
+        .await
+    {
         // Binding is permanent (only ACCOUNT_MAP_OVERRIDE undoes it), so the
-        // name must literally be in what was said, not inferred by the model.
+        // name must literally be in this message, not inferred by the model
+        // (from context either: 「hearth 對」 after 「要綁定為 jonathan 嗎？」).
         Ok(Action::Bind { slug }) if !request.to_ascii_lowercase().contains(&slug) => {
             Action::Clarify {
                 question: format!("要綁定為 {slug} 嗎？請直接說「hearth 我是 {slug}」"),
@@ -72,7 +84,7 @@ pub async fn respond(
 mod tests {
     use super::*;
     use crate::ai::AiClient;
-    use crate::domain::reminders;
+    use crate::domain::{conversation, reminders};
     use crate::line::client::LineClient;
     use serde_json::{Value, json};
     use sqlx::PgPool;
@@ -135,7 +147,7 @@ mod tests {
     }
 
     async fn say(s: &AppState, uid: Option<&str>, text: &str) -> String {
-        match respond(s, uid, text, now()).await.unwrap() {
+        match respond(s, uid, text, None, now()).await.unwrap() {
             Message::Text { text } => text,
             other => panic!("expected text, got {other:?}"),
         }
@@ -176,7 +188,10 @@ mod tests {
             )
         );
         let sent = ai_requests(&ai).await;
-        assert_eq!(sent[0]["input"], "Jonathan：明天早上九點提醒我繳電費");
+        assert_eq!(
+            sent[0]["input"][0]["content"],
+            "Jonathan：明天早上九點提醒我繳電費"
+        );
     }
 
     #[sqlx::test]
@@ -188,7 +203,7 @@ mod tests {
             "已綁定：這個帳號是 Vicky"
         );
         assert_eq!(
-            ai_requests(&ai).await[0]["input"],
+            ai_requests(&ai).await[0]["input"][0]["content"],
             "（尚未綁定的成員）：我是 vicky"
         );
     }
@@ -201,6 +216,58 @@ mod tests {
         assert_eq!(
             say(&s, Some("Unew"), "我是他老婆").await,
             "要綁定為 jonathan 嗎？請直接說「hearth 我是 jonathan」"
+        );
+        assert_eq!(identity::person_for(&pool, "Unew").await.unwrap(), None);
+    }
+
+    #[sqlx::test]
+    async fn follow_ups_see_the_conversation(pool: PgPool) {
+        identity::bind(&pool, "Uj", "jonathan").await.unwrap();
+        let ask = openai(json!({"action": "clarify", "remind_at": null, "id": null, "text": "", "question": "要幾點提醒？"})).await;
+        let s = state(pool.clone(), Some(&ask));
+        assert_eq!(
+            say(&s, Some("Uj"), "晚上提醒我倒垃圾").await,
+            "要幾點提醒？"
+        );
+        assert_eq!(
+            ai_requests(&ask).await[0]["input"],
+            json!([{"role": "user", "content": "Jonathan：晚上提醒我倒垃圾"}]),
+            "no history yet, and the request is not duplicated"
+        );
+        // handle() records the reply after LINE accepts it.
+        conversation::record_bot(&pool, now(), "要幾點提醒？", Some("m1"))
+            .await
+            .unwrap();
+
+        let set = openai(action("reminder", "倒垃圾", Some("2026-12-11T19:00"))).await;
+        let s = state(pool.clone(), Some(&set));
+        let reply = match respond(&s, Some("Uj"), "七點", Some("m1"), now())
+            .await
+            .unwrap()
+        {
+            Message::Text { text } => text,
+            other => panic!("{other:?}"),
+        };
+        assert!(reply.contains("12/11（五）19:00 倒垃圾"), "{reply}");
+        assert_eq!(
+            ai_requests(&set).await[0]["input"],
+            json!([
+                {"role": "user", "content": "Jonathan：晚上提醒我倒垃圾"},
+                {"role": "assistant", "content": "要幾點提醒？"},
+                {"role": "user", "content": "Jonathan（回覆 bot 的「要幾點提醒？」）：七點"}
+            ])
+        );
+    }
+
+    #[sqlx::test]
+    async fn bind_is_not_taken_from_context(pool: PgPool) {
+        let ai = openai(action("bind", "jonathan", None)).await;
+        let s = state(pool.clone(), Some(&ai));
+        // The bot asked 「要綁定為 jonathan 嗎？」; 「對」 doesn't name anyone.
+        assert!(
+            say(&s, Some("Unew"), "對")
+                .await
+                .starts_with("要綁定為 jonathan 嗎")
         );
         assert_eq!(identity::person_for(&pool, "Unew").await.unwrap(), None);
     }

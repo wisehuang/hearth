@@ -254,3 +254,61 @@ async fn postback_tap_gets_a_reply(pool: PgPool) {
     state.tasks.close();
     state.tasks.wait().await;
 }
+
+#[sqlx::test]
+async fn replying_to_a_bot_message_reaches_the_bot(pool: PgPool) {
+    hearth::domain::conversation::record_bot(
+        &pool,
+        jiff::Timestamp::now(),
+        "要幾點提醒？",
+        Some("bot-1"),
+    )
+    .await
+    .unwrap();
+    let line = MockServer::start().await;
+    // No AI configured: the AI layer's answer proves the quote was routed there.
+    Mock::given(method("POST"))
+        .and(path("/v2/bot/message/reply"))
+        .and(body_json(json!({
+            "replyToken": "rt",
+            "messages": [{"type": "text", "text": "AI 功能尚未設定（缺少 OPENAI_API_KEY）"}]
+        })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"sentMessages": [{"id": "bot-2"}]})),
+        )
+        .expect(1)
+        .mount(&line)
+        .await;
+
+    let state = state(pool.clone(), Some("C1"), &line.uri());
+    let event = |id: &str, quoted: &str| {
+        json!({
+            "type": "message", "webhookEventId": id, "replyToken": "rt",
+            "source": {"type": "group", "groupId": "C1", "userId": "Uj"},
+            "message": {"type": "text", "id": id, "text": "七點", "quotedMessageId": quoted}
+        })
+    };
+    // Quoting the bot: answered. Quoting someone else: chat (Uj was
+    // already hinted once, so silent).
+    sqlx::query("INSERT INTO line_accounts (line_user_id, bind_prompted_at) VALUES ('Uj', now())")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let body =
+        json!({"destination": "x", "events": [event("e-q1", "bot-1"), event("e-q2", "someone")]})
+            .to_string();
+    let res = hearth::app(state.clone())
+        .oneshot(callback(&body, Some(&sign(&body))))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    state.tasks.close();
+    state.tasks.wait().await;
+
+    // The reply itself is now a bot message too, so it can be quoted next.
+    assert!(
+        hearth::domain::conversation::is_bot_message(&pool, "bot-2")
+            .await
+            .unwrap()
+    );
+}
