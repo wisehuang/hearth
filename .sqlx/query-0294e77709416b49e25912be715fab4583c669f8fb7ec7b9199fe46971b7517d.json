@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE scheduled_pushes SET deferred_at = fire_at",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "0294e77709416b49e25912be715fab4583c669f8fb7ec7b9199fe46971b7517d"
+}

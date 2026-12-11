@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, fire_at, payload->>'text' AS \"text!\"\n           FROM scheduled_pushes\n           WHERE kind = 'reminder' AND sent_at IS NULL AND failed_at IS NULL\n           ORDER BY fire_at, id",
+  "query": "SELECT id, fire_at, payload->>'text' AS \"text!\"\n           FROM scheduled_pushes\n           WHERE kind = 'reminder' AND sent_at IS NULL AND failed_at IS NULL AND deferred_at IS NULL\n           ORDER BY fire_at, id",
   "describe": {
     "columns": [
       {
@@ -41,5 +41,5 @@
       null
     ]
   },
-  "hash": "57ed5c3130fd5d562f667a2071cf92393e9eb36f332c77e7f1295e01a4e03343"
+  "hash": "00aedaf86182e7a61ce769cfb0334deaff863ac460ebeee6b226a03706094040"
 }

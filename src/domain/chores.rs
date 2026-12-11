@@ -48,6 +48,9 @@ pub enum CompleteOutcome {
     Completed(ChoreStatus),
     /// Idempotent repeat (second tap, other account): reports who did it.
     AlreadyDone(ChoreStatus),
+    /// Not `today`'s (a button in an old 「今天」 bubble), done or not.
+    /// Like 刷了, completion only applies to today.
+    NotToday(ChoreStatus),
     NotFound,
 }
 
@@ -111,26 +114,28 @@ pub async fn complete_by_key(
     .fetch_optional(pool)
     .await?;
     match id {
-        Some(id) => complete_instance(pool, id, person_id, at).await,
+        Some(id) => complete_instance(pool, id, date, person_id, at).await,
         None => Ok(CompleteOutcome::NotFound),
     }
 }
 
-/// Marks one instance done (the Flex "完成" button). The `done_at IS NULL`
-/// guard makes concurrent taps safe: exactly one wins, the rest see
-/// `AlreadyDone` with the winner's name and time.
+/// Marks one instance done (the Flex "完成" button) if it belongs to
+/// `today`. The `done_at IS NULL` guard makes concurrent taps safe: exactly
+/// one wins, the rest see `AlreadyDone` with the winner's name and time.
 pub async fn complete_instance(
     pool: &PgPool,
     instance_id: i64,
+    today: Date,
     person_id: i64,
     at: Timestamp,
 ) -> Result<CompleteOutcome> {
     let updated = sqlx::query!(
         "UPDATE chore_instances SET done_by_person_id = $2, done_at = $3
-         WHERE id = $1 AND done_at IS NULL",
+         WHERE id = $1 AND date = $4 AND done_at IS NULL",
         instance_id,
         person_id,
-        at.to_sqlx()
+        at.to_sqlx(),
+        today.to_sqlx()
     )
     .execute(pool)
     .await?
@@ -140,6 +145,8 @@ pub async fn complete_instance(
     Ok(match (status, updated) {
         (None, _) => CompleteOutcome::NotFound,
         (Some(s), 1) => CompleteOutcome::Completed(s),
+        // Checked first: an old bubble's tap must not read as today's status.
+        (Some(s), _) if s.date != today => CompleteOutcome::NotToday(s),
         (Some(s), _) => CompleteOutcome::AlreadyDone(s),
     })
 }
@@ -255,13 +262,32 @@ mod tests {
         assert_eq!(s.done.as_ref().unwrap().by, "Jonathan");
 
         // Second tap from the other person: reports the original completion.
-        let again = complete_instance(&pool, s.instance_id, vicky, AT)
+        let again = complete_instance(&pool, s.instance_id, d, vicky, AT)
             .await
             .unwrap();
         let CompleteOutcome::AlreadyDone(a) = again else {
             panic!("expected AlreadyDone")
         };
         assert_eq!(a.done, s.done, "unchanged by the repeat");
+    }
+
+    #[sqlx::test]
+    async fn old_days_cannot_be_completed(pool: PgPool) {
+        let jonathan = person_id(&pool, "jonathan").await;
+        let yesterday = day_status(&pool, date(2026, 12, 11)).await.unwrap();
+        let id = yesterday[0].instance_id;
+        let out = complete_instance(&pool, id, date(2026, 12, 12), jonathan, AT)
+            .await
+            .unwrap();
+        assert!(matches!(out, CompleteOutcome::NotToday(s) if s.done.is_none()));
+
+        // Done yesterday: still NotToday, so the reply can't suggest today is done.
+        let y = date(2026, 12, 11);
+        complete_instance(&pool, id, y, jonathan, AT).await.unwrap();
+        let out = complete_instance(&pool, id, date(2026, 12, 12), jonathan, AT)
+            .await
+            .unwrap();
+        assert!(matches!(out, CompleteOutcome::NotToday(s) if s.done.is_some()));
     }
 
     #[sqlx::test]
@@ -275,7 +301,7 @@ mod tests {
             CompleteOutcome::NotFound
         );
         assert_eq!(
-            complete_instance(&pool, 999_999, jonathan, AT)
+            complete_instance(&pool, 999_999, d, jonathan, AT)
                 .await
                 .unwrap(),
             CompleteOutcome::NotFound

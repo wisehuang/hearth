@@ -37,13 +37,38 @@ pub async fn schedule(pool: &PgPool, fire_at: Timestamp, text: &str) -> Result<R
     })
 }
 
-/// Reminders not yet sent (including deferred ones still waiting), soonest first.
+/// Reminders still waiting to be pushed, soonest first. Deferred ones are
+/// excluded: the quota guard held them back for good (see [`deferred`]).
 pub async fn upcoming(pool: &PgPool) -> Result<Vec<Reminder>> {
     let rows = sqlx::query!(
         r#"SELECT id, fire_at, payload->>'text' AS "text!"
            FROM scheduled_pushes
-           WHERE kind = 'reminder' AND sent_at IS NULL AND failed_at IS NULL
+           WHERE kind = 'reminder' AND sent_at IS NULL AND failed_at IS NULL AND deferred_at IS NULL
            ORDER BY fire_at, id"#
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| Reminder {
+            id: r.id,
+            fire_at: r.fire_at.to_jiff(),
+            text: r.text,
+        })
+        .collect())
+}
+
+/// Reminders the quota guard held back that were due on or after `since`.
+/// Nothing re-sends a deferred row, so the 「今天」 reply is where they
+/// surface; the window keeps old ones from piling up there forever.
+pub async fn deferred(pool: &PgPool, since: Timestamp) -> Result<Vec<Reminder>> {
+    let rows = sqlx::query!(
+        r#"SELECT id, fire_at, payload->>'text' AS "text!"
+           FROM scheduled_pushes
+           WHERE kind = 'reminder' AND deferred_at IS NOT NULL AND sent_at IS NULL
+             AND fire_at >= $1
+           ORDER BY fire_at, id"#,
+        since.to_sqlx()
     )
     .fetch_all(pool)
     .await?;
@@ -125,5 +150,29 @@ mod tests {
             .unwrap();
         assert_eq!(cancel(&pool, vet).await.unwrap(), CancelOutcome::NotPending);
         assert!(upcoming(&pool).await.unwrap().is_empty());
+    }
+
+    #[sqlx::test]
+    async fn deferred_reminders_leave_upcoming_and_age_out(pool: PgPool) {
+        sqlx::query!("UPDATE scheduled_pushes SET deferred_at = fire_at")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(upcoming(&pool).await.unwrap().is_empty());
+        // The vet reminder fires 2026-12-18T10:00Z.
+        let since = |s: &str| s.parse::<Timestamp>().unwrap();
+        assert_eq!(
+            deferred(&pool, since("2026-12-18T00:00:00Z"))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            deferred(&pool, since("2026-12-19T00:00:00Z"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

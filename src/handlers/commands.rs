@@ -5,15 +5,17 @@
 //! for anyone; commands that record who did something need a bound account.
 
 use anyhow::Result;
-use jiff::Timestamp;
 use jiff::civil::Weekday;
 use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
+use serde_json::json;
 
 use crate::AppState;
 use crate::domain::chores::{self, local_date};
 use crate::domain::identity::{self, BindOutcome, Person};
 use crate::domain::reminders::{self, CancelOutcome};
 use crate::domain::{memos, quota};
+use crate::line::client::Message;
 
 #[derive(Debug, PartialEq)]
 pub enum Command {
@@ -81,14 +83,14 @@ pub fn parse(text: &str) -> Option<Command> {
     None
 }
 
-/// Reply text for a group message, or `None` to stay silent. `user_id` is the
+/// Reply to a group message, or `None` to stay silent. `user_id` is the
 /// sender's LINE account, which LINE does not always include.
 pub async fn respond(
     state: &AppState,
     user_id: Option<&str>,
     text: &str,
     now: Timestamp,
-) -> Result<Option<String>> {
+) -> Result<Option<Message>> {
     let pool = &state.db;
     let Some(cmd) = parse(text) else {
         // Chat from an unbound account gets the binding hint once (bound
@@ -97,7 +99,7 @@ pub async fn respond(
         let hint = async {
             match user_id {
                 Some(uid) if identity::take_bind_prompt(pool, uid).await? => {
-                    bind_hint(state).await.map(Some)
+                    bind_hint(state).await.map(|t| Some(Message::text(t)))
                 }
                 _ => Ok(None),
             }
@@ -119,7 +121,7 @@ pub async fn respond(
         Command::Help => HELP.to_owned(),
         Command::Bind(slug) => {
             let Some(uid) = user_id else {
-                return Ok(Some(NO_USER_ID.to_owned()));
+                return Ok(Some(Message::text(NO_USER_ID)));
             };
             match identity::bind(pool, uid, &slug).await? {
                 BindOutcome::Bound(p) => format!("已綁定：這個帳號是 {}", p.display_name),
@@ -138,8 +140,8 @@ pub async fn respond(
             (None, Some(_)) => bind_hint(state).await?,
             (None, None) => NO_USER_ID.to_owned(),
         },
-        Command::Today => today(state, now).await?,
-        Command::ListMemos => memo_list(&memos::open(pool).await?),
+        Command::Today => return today(state, now).await.map(Some),
+        Command::ListMemos => memo_list(&memos::open(pool).await?, usize::MAX),
         Command::Quota => quota_text(state, now).await?,
         Command::ListReminders => reminder_list(state, now).await?,
         Command::AddMemo(_)
@@ -147,15 +149,59 @@ pub async fn respond(
         | Command::Brushed
         | Command::CancelReminder(_) => {
             let Some(p) = person().await? else {
-                return Ok(Some(match user_id {
+                return Ok(Some(Message::text(match user_id {
                     Some(_) => bind_hint(state).await?,
                     None => NO_USER_ID.to_owned(),
-                }));
+                })));
             };
             person_command(state, cmd, &p, now).await?
         }
     };
-    Ok(Some(reply))
+    Ok(Some(Message::text(reply)))
+}
+
+/// A tap on a 「今天」 完成 button: `data` is `a=done&i=<chore instance id>`.
+/// Anything else is not ours and gets no reply. Like 刷了, it records who
+/// did it, so the account must be bound.
+pub async fn postback(
+    state: &AppState,
+    user_id: Option<&str>,
+    data: &str,
+    now: Timestamp,
+) -> Result<Option<String>> {
+    let mut action = None;
+    let mut instance_id = None;
+    for pair in data.split('&') {
+        match pair.split_once('=') {
+            Some(("a", v)) => action = Some(v),
+            Some(("i", v)) => instance_id = v.parse::<i64>().ok(),
+            _ => {}
+        }
+    }
+    let (Some("done"), Some(instance_id)) = (action, instance_id) else {
+        tracing::warn!(data, "unknown postback data");
+        return Ok(None);
+    };
+    let Some(uid) = user_id else {
+        return Ok(Some(NO_USER_ID.to_owned()));
+    };
+    let Some(p) = identity::person_for(&state.db, uid).await? else {
+        return Ok(Some(bind_hint(state).await?));
+    };
+    let today = local_date(now, &state.tz);
+    let outcome = chores::complete_instance(&state.db, instance_id, today, p.id, now).await?;
+    Ok(Some(match outcome {
+        chores::CompleteOutcome::Completed(s) | chores::CompleteOutcome::AlreadyDone(s) => {
+            done_line(&s, &state.tz)
+        }
+        chores::CompleteOutcome::NotToday(s) => format!(
+            "這是 {}/{} 的{}，只能完成今天的項目（輸入「今天」看最新的）",
+            s.date.month(),
+            s.date.day(),
+            s.name
+        ),
+        chores::CompleteOutcome::NotFound => "找不到這個項目".to_owned(),
+    }))
 }
 
 pub(crate) const NO_USER_ID: &str =
@@ -194,7 +240,10 @@ async fn person_command(
                     format!("{} 完成，記錄為 {}", s.name, p.display_name)
                 }
                 chores::CompleteOutcome::AlreadyDone(s) => done_line(&s, &state.tz),
-                chores::CompleteOutcome::NotFound => "今天沒有刷牙這項".to_owned(),
+                // complete_by_key looks up today's instance, so NotToday can't occur.
+                chores::CompleteOutcome::NotToday(_) | chores::CompleteOutcome::NotFound => {
+                    "今天沒有刷牙這項".to_owned()
+                }
             }
         }
         Command::CancelReminder(id) => match reminders::cancel(pool, id).await? {
@@ -211,42 +260,109 @@ async fn person_command(
     })
 }
 
-async fn today(state: &AppState, now: Timestamp) -> Result<String> {
-    let date = local_date(now, &state.tz);
-    let mut out = format!(
+/// Memos shown in the 「今天」 bubble; 清單 lists them all.
+const BUBBLE_MEMOS: usize = 10;
+/// Deferred reminders due this recently are shown in 「今天」.
+const DEFERRED_WINDOW: SignedDuration = SignedDuration::from_hours(72);
+/// LINE's limit on a Flex message's altText, in characters.
+const ALT_TEXT_MAX: usize = 1500;
+
+/// Today's chores, reminders the quota held back, and open memos, as a Flex
+/// bubble with a 完成 (postback) button per open chore. The altText carries
+/// the same content as plain text, for notifications and old clients.
+async fn today(state: &AppState, now: Timestamp) -> Result<Message> {
+    let tz = &state.tz;
+    let date = local_date(now, tz);
+    let chores = chores::day_status(&state.db, date).await?;
+    let deferred = reminders::deferred(&state.db, now - DEFERRED_WINDOW).await?;
+    let open = memos::open(&state.db).await?;
+
+    let title = format!(
         "今天 {}/{}（{}）",
         date.month(),
         date.day(),
         weekday_zh(date.weekday())
     );
-    for s in chores::day_status(&state.db, date).await? {
+    let mut alt = title.clone();
+    let mut body = vec![json!({"type": "text", "text": title, "weight": "bold", "size": "lg"})];
+
+    for s in &chores {
         let who = s
             .assignee
             .as_deref()
             .map(|a| format!("（{a}）"))
             .unwrap_or_default();
-        let status = match &s.done {
-            Some(d) => format!("✅ {} {}", d.by, hhmm(d.at, &state.tz)),
-            None => "未完成".to_owned(),
+        let label = format!("{} {}{who}", s.name, s.due.strftime("%H:%M"));
+        let (status, right) = match &s.done {
+            Some(d) => {
+                let status = format!("✅ {} {}", d.by, hhmm(d.at, tz));
+                let right = json!({"type": "text", "text": status, "size": "sm",
+                                   "color": "#888888", "flex": 0, "gravity": "center"});
+                (status, right)
+            }
+            None => (
+                "未完成".to_owned(),
+                json!({"type": "button", "style": "primary", "height": "sm", "flex": 0,
+                       "action": {"type": "postback", "label": "完成",
+                                  "data": format!("a=done&i={}", s.instance_id)}}),
+            ),
         };
-        out.push_str(&format!(
-            "\n・{} {}{who}：{status}",
-            s.name,
-            s.due.strftime("%H:%M")
-        ));
+        alt.push_str(&format!("\n・{label}：{status}"));
+        body.push(json!({"type": "box", "layout": "horizontal", "margin": "md", "spacing": "md",
+                         "contents": [{"type": "text", "text": label, "wrap": true, "gravity": "center"}, right]}));
     }
-    out.push('\n');
-    out.push_str(&memo_list(&memos::open(&state.db).await?));
-    Ok(out)
+
+    if !deferred.is_empty() {
+        let mut text = String::from("額度不足、未推播的提醒：");
+        for r in &deferred {
+            text.push_str(&format!(
+                "\n#{} {} {}",
+                r.id,
+                local_datetime_label(r.fire_at, now, tz),
+                r.text
+            ));
+        }
+        alt.push('\n');
+        alt.push_str(&text);
+        body.push(json!({"type": "separator", "margin": "lg"}));
+        body.push(
+            json!({"type": "text", "text": text, "wrap": true, "size": "sm", "margin": "lg"}),
+        );
+    }
+
+    alt.push('\n');
+    alt.push_str(&memo_list(&open, usize::MAX));
+    body.push(json!({"type": "separator", "margin": "lg"}));
+    body.push(
+        json!({"type": "text", "text": memo_list(&open, BUBBLE_MEMOS),
+                     "wrap": true, "size": "sm", "margin": "lg"}),
+    );
+
+    if alt.chars().count() > ALT_TEXT_MAX {
+        alt = alt.chars().take(ALT_TEXT_MAX - 1).collect();
+        alt.push('…');
+    }
+    Ok(Message::Flex {
+        alt_text: alt,
+        contents: json!({"type": "bubble",
+                         "body": {"type": "box", "layout": "vertical", "contents": body}}),
+    })
 }
 
-fn memo_list(open: &[memos::Memo]) -> String {
+/// Open memos, at most `limit` of them (the rest are counted, not listed).
+fn memo_list(open: &[memos::Memo], limit: usize) -> String {
     if open.is_empty() {
         return "沒有待辦備忘".to_owned();
     }
     let mut out = String::from("待辦備忘：");
-    for m in open {
+    for m in open.iter().take(limit) {
         out.push_str(&format!("\n#{} {}（{}）", m.id, m.text, m.created_by));
+    }
+    if open.len() > limit {
+        out.push_str(&format!(
+            "\n…還有 {} 則，輸入「清單」查看",
+            open.len() - limit
+        ));
     }
     out
 }
@@ -375,8 +491,20 @@ mod tests {
         "2026-12-12T12:00:00Z".parse().unwrap()
     }
 
+    /// The reply as text; for Flex, its altText (which has the same content).
+    fn text_of(m: Message) -> String {
+        match m {
+            Message::Text { text } | Message::TextV2 { text, .. } => text,
+            Message::Flex { alt_text, .. } => alt_text,
+        }
+    }
+
     async fn say(s: &AppState, uid: Option<&str>, text: &str) -> Option<String> {
-        respond(s, uid, text, now()).await.unwrap()
+        respond(s, uid, text, now()).await.unwrap().map(text_of)
+    }
+
+    async fn tap(s: &AppState, uid: Option<&str>, data: &str, at: Timestamp) -> Option<String> {
+        postback(s, uid, data, at).await.unwrap()
     }
 
     #[sqlx::test]
@@ -544,6 +672,126 @@ mod tests {
         );
     }
 
+    #[sqlx::test]
+    async fn today_is_a_flex_bubble_with_done_buttons(pool: PgPool) {
+        let s = state(pool.clone());
+        // Quota held back the vet reminder (due 12/18); shown while recent.
+        sqlx::query!("UPDATE scheduled_pushes SET deferred_at = fire_at")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let on_18th: Timestamp = "2026-12-18T12:00:00Z".parse().unwrap();
+        let Some(Message::Flex { alt_text, contents }) =
+            respond(&s, None, "今天", on_18th).await.unwrap()
+        else {
+            panic!("expected Flex");
+        };
+        assert!(
+            alt_text.contains("額度不足、未推播的提醒：\n#"),
+            "{alt_text}"
+        );
+        assert!(alt_text.contains("記得帶維妮去看醫生"), "{alt_text}");
+
+        let id = chores::day_status(&s.db, jiff::civil::date(2026, 12, 18))
+            .await
+            .unwrap()[0]
+            .instance_id;
+        let row = &contents["body"]["contents"][1];
+        assert_eq!(row["contents"][0]["text"], "維妮刷牙 21:30（Vicky）");
+        assert_eq!(
+            row["contents"][1]["action"],
+            serde_json::json!({"type": "postback", "label": "完成", "data": format!("a=done&i={id}")})
+        );
+    }
+
+    #[sqlx::test]
+    async fn bubble_lists_ten_memos_and_counts_the_rest(pool: PgPool) {
+        let s = state(pool);
+        say(&s, Some("Uj"), "我是 jonathan").await;
+        for i in 0..12 {
+            say(&s, Some("Uj"), &format!("記 項目{i}")).await;
+        }
+        let Some(Message::Flex { alt_text, contents }) =
+            respond(&s, None, "今天", now()).await.unwrap()
+        else {
+            panic!("expected Flex");
+        };
+        assert!(alt_text.contains("項目11"), "altText lists every memo");
+        let memo_text = contents["body"]["contents"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(memo_text.contains("項目9") && !memo_text.contains("項目10"));
+        assert!(
+            memo_text.ends_with("…還有 2 則，輸入「清單」查看"),
+            "{memo_text}"
+        );
+    }
+
+    #[sqlx::test]
+    async fn done_button_flow(pool: PgPool) {
+        let s = state(pool);
+        let id = chores::day_status(&s.db, jiff::civil::date(2026, 12, 12))
+            .await
+            .unwrap()[0]
+            .instance_id;
+        let data = format!("a=done&i={id}");
+
+        assert!(
+            tap(&s, Some("Uv"), &data, now())
+                .await
+                .unwrap()
+                .contains("請先綁定")
+        );
+        assert!(
+            tap(&s, None, &data, now())
+                .await
+                .unwrap()
+                .contains("沒有提供你的帳號")
+        );
+        assert_eq!(tap(&s, Some("Uv"), "a=nope&i=1", now()).await, None);
+        assert_eq!(tap(&s, Some("Uv"), "a=done&i=x", now()).await, None);
+
+        say(&s, Some("Uv"), "我是 vicky").await;
+        say(&s, Some("Uj"), "我是 jonathan").await;
+        assert_eq!(
+            tap(&s, Some("Uv"), &data, now()).await.unwrap(),
+            "維妮刷牙 已由 Vicky 在 20:00 完成"
+        );
+        // A second tap (any account, any time) reports the first completion.
+        let later: Timestamp = "2026-12-12T13:00:00Z".parse().unwrap();
+        assert_eq!(
+            tap(&s, Some("Uj"), &data, later).await.unwrap(),
+            "維妮刷牙 已由 Vicky 在 20:00 完成"
+        );
+        assert!(
+            say(&s, None, "今天")
+                .await
+                .unwrap()
+                .contains("✅ Vicky 20:00")
+        );
+
+        // Another day's button does nothing today.
+        let next = chores::day_status(&s.db, jiff::civil::date(2026, 12, 13))
+            .await
+            .unwrap()[0]
+            .instance_id;
+        assert!(
+            tap(&s, Some("Uj"), &format!("a=done&i={next}"), now())
+                .await
+                .unwrap()
+                .starts_with("這是 12/13 的維妮刷牙")
+        );
+        assert_eq!(
+            tap(&s, Some("Uj"), "a=done&i=999999", now()).await.unwrap(),
+            "找不到這個項目"
+        );
+    }
+
     #[tokio::test]
     async fn chat_stays_silent_when_db_is_down() {
         let down = sqlx::postgres::PgPoolOptions::new()
@@ -558,8 +806,8 @@ mod tests {
         // Commands still surface the failure (the caller replies with an apology).
         assert!(respond(&s, Some("U1"), "清單", now()).await.is_err());
         assert_eq!(
-            respond(&s, None, "說明", now()).await.unwrap().as_deref(),
-            Some(HELP)
+            respond(&s, None, "說明", now()).await.unwrap(),
+            Some(Message::text(HELP))
         );
     }
 

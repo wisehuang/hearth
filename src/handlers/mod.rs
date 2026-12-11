@@ -89,41 +89,44 @@ async fn dispatch(state: Arc<AppState>, events: Vec<Event>) {
 
 /// One event from the allowed group. Text is a command if it matches one
 /// exactly; otherwise, if addressed to the bot ("hearth …" or @-mention), it
-/// goes to the AI; anything else is chat. Postbacks arrive in a later step.
+/// goes to the AI; anything else is chat. Postbacks are 「今天」 button taps.
 async fn handle(state: &AppState, event: &Event) {
-    let EventKind::Message { message } = &event.kind else {
-        tracing::debug!(event_id = %event.webhook_event_id, kind = ?event.kind, "no handler for event");
-        return;
-    };
-    let InboundMessage::Text { text, .. } = message else {
-        tracing::debug!(event_id = %event.webhook_event_id, kind = ?event.kind, "no handler for event");
-        return;
-    };
     let user_id = match &event.source {
         Source::Group { user_id, .. } => user_id.as_deref(),
         _ => None,
     };
     let now = jiff::Timestamp::now();
-    let result = match assistant::trigger(text, message.mentions_bot()) {
-        Some(request) if commands::parse(text).is_none() => {
-            assistant::respond(state, user_id, request, now)
-                .await
-                .map(Some)
+    let result = match &event.kind {
+        EventKind::Postback { postback } => commands::postback(state, user_id, &postback.data, now)
+            .await
+            .map(|r| r.map(Message::text)),
+        EventKind::Message {
+            message: message @ InboundMessage::Text { text, .. },
+        } => match assistant::trigger(text, message.mentions_bot()) {
+            Some(request) if commands::parse(text).is_none() => {
+                assistant::respond(state, user_id, request, now)
+                    .await
+                    .map(|r| Some(Message::text(r)))
+            }
+            _ => commands::respond(state, user_id, text, now).await,
+        },
+        _ => {
+            tracing::debug!(event_id = %event.webhook_event_id, kind = ?event.kind, "no handler for event");
+            return;
         }
-        _ => commands::respond(state, user_id, text, now).await,
     };
     let reply = match result {
         Ok(Some(reply)) => reply,
         Ok(None) => return,
         Err(err) => {
-            tracing::error!(error = %err, event_id = %event.webhook_event_id, "command failed");
-            "出了點問題，請稍後再試".to_owned()
+            tracing::error!(error = format!("{err:#}"), event_id = %event.webhook_event_id, "command failed");
+            Message::text("出了點問題，請稍後再試")
         }
     };
     let Some(token) = &event.reply_token else {
         return;
     };
-    if let Err(err) = state.line.reply(token, &[Message::text(reply)]).await {
+    if let Err(err) = state.line.reply(token, &[reply]).await {
         tracing::error!(error = %err, event_id = %event.webhook_event_id, "reply failed");
     }
 }

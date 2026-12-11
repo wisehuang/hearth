@@ -16,12 +16,19 @@ pub struct LineClient {
     access_token: String,
 }
 
-/// Message objects we send. Flex is added by the step that needs it.
+/// Message objects we send.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Message {
     Text {
         text: String,
+    },
+    /// `contents` is a Flex container (bubble) built with `json!`; `alt_text`
+    /// (max 1500 chars) is what notifications and the chat list show.
+    Flex {
+        #[serde(rename = "altText")]
+        alt_text: String,
+        contents: serde_json::Value,
     },
     /// Text with `{key}` placeholders substituted by mentions (group chats
     /// only). Literal braces must be doubled; see [`Message::mention_prefixed`].
@@ -271,6 +278,18 @@ mod tests {
                 "text": "{who} 提醒 {{x}}",
                 "substitution": {"who": {"type": "mention", "mentionee": {"type": "user", "userId": "U1"}}}
             })
+        );
+    }
+
+    #[test]
+    fn flex_message_uses_alt_text_key() {
+        let m = Message::Flex {
+            alt_text: "今天".into(),
+            contents: json!({"type": "bubble"}),
+        };
+        assert_eq!(
+            serde_json::to_value(m).unwrap(),
+            json!({"type": "flex", "altText": "今天", "contents": {"type": "bubble"}})
         );
     }
 

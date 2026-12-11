@@ -451,7 +451,7 @@ mod tests {
 
     #[sqlx::test]
     async fn quota_guard_defers_reminders(pool: PgPool) {
-        sqlx::query!("INSERT INTO push_log (sent_at, kind, recipients) VALUES ('2026-12-10 00:00:00+00', 'summary', 180)")
+        sqlx::query!("INSERT INTO push_log (sent_at, kind, recipients) VALUES ('2026-12-10 00:00:00+00', 'reminder', 197)")
             .execute(&pool)
             .await
             .unwrap();
@@ -464,7 +464,7 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert!(deferred, "kept for the daily summary");
+        assert!(deferred, "shown in the 「今天」 reply instead");
     }
 
     // 2026-12-12 is Vicky's brushing day; due 21:30 Taipei = 13:30Z.

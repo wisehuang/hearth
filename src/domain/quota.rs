@@ -7,8 +7,6 @@ use jiff::tz::TimeZone;
 use sqlx::PgPool;
 
 pub const MONTHLY_FREE_MESSAGES: i64 = 200;
-/// PLAN §4.6: from this usage on, only the daily summary is pushed.
-pub const SOFT_LIMIT: i64 = 180;
 /// Decision 2026-12-11: at most this many reminder pushes a month.
 pub const MONTHLY_REMINDER_PUSHES: i64 = 30;
 
@@ -18,23 +16,17 @@ pub const REMINDER_KINDS: [&str; 2] = ["reminder", "chore_reminder"];
 #[derive(Debug, PartialEq)]
 pub enum Gate {
     Send,
-    /// Hold back (fold into the next daily summary) for this reason.
+    /// Hold back for this reason. Deferred reminders are not re-sent; the
+    /// 「今天」 reply lists them instead (there is no pushed daily summary).
     Defer(&'static str),
 }
 
 /// Whether a push of `kind` costing `recipients` messages may go out, given
 /// `used` messages and `reminders_sent` reminder pushes so far this month.
-/// The free allowance is never exceeded; the summary is exempt from the
-/// soft limit and the reminder cap since it is where deferred items go.
+/// The free allowance is never exceeded.
 pub fn gate(kind: &str, recipients: i64, used: i64, reminders_sent: i64) -> Gate {
     if used + recipients > MONTHLY_FREE_MESSAGES {
         return Gate::Defer("monthly free messages exhausted");
-    }
-    if kind == "summary" {
-        return Gate::Send;
-    }
-    if used + recipients > SOFT_LIMIT {
-        return Gate::Defer("soft limit reached; only the summary is pushed");
     }
     if REMINDER_KINDS.contains(&kind) && reminders_sent >= MONTHLY_REMINDER_PUSHES {
         return Gate::Defer("monthly reminder cap reached");
@@ -88,22 +80,14 @@ mod tests {
             gate("reminder", 4, 0, 30),
             Gate::Defer("monthly reminder cap reached")
         );
-        assert!(
-            matches!(gate("chore_reminder", 4, 177, 0), Gate::Defer(_)),
-            "181 > soft limit"
+        assert_eq!(
+            gate("chore_reminder", 4, 196, 0),
+            Gate::Send,
+            "exactly 200 is fine"
         );
         assert_eq!(
-            gate("chore_reminder", 4, 176, 0),
-            Gate::Send,
-            "exactly 180 is fine"
-        );
-        assert_eq!(
-            gate("summary", 4, 190, 99),
-            Gate::Send,
-            "summary ignores soft limit and cap"
-        );
-        assert!(
-            matches!(gate("summary", 4, 197, 0), Gate::Defer(_)),
+            gate("chore_reminder", 4, 197, 0),
+            Gate::Defer("monthly free messages exhausted"),
             "never above 200"
         );
     }

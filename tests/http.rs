@@ -218,3 +218,34 @@ async fn hearth_prefix_routes_to_the_ai_layer(pool: PgPool) {
     state.tasks.close();
     state.tasks.wait().await;
 }
+
+#[sqlx::test]
+async fn postback_tap_gets_a_reply(pool: PgPool) {
+    let line = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v2/bot/message/reply"))
+        .and(body_json(json!({
+            "replyToken": "rt",
+            "messages": [{"type": "text", "text": "請先綁定身分：輸入「我是 jonathan」或「我是 vicky」"}]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"sentMessages": []})))
+        .expect(1)
+        .mount(&line)
+        .await;
+
+    // An unbound account tapping 完成: routed to the postback handler.
+    let state = state(pool, Some("C1"), &line.uri());
+    let body = json!({"destination": "x", "events": [{
+        "type": "postback", "webhookEventId": "e-pb", "replyToken": "rt",
+        "source": {"type": "group", "groupId": "C1", "userId": "U1"},
+        "postback": {"data": "a=done&i=1"}
+    }]})
+    .to_string();
+    let res = hearth::app(state.clone())
+        .oneshot(callback(&body, Some(&sign(&body))))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    state.tasks.close();
+    state.tasks.wait().await;
+}
