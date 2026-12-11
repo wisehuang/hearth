@@ -59,6 +59,6 @@ mod tests {
             .fetch_all(&pool)
             .await
             .unwrap();
-        assert_eq!(chores, ["brush", "walk_am", "walk_pm"]);
+        assert_eq!(chores, ["brush"], "dog walks are not tracked");
     }
 }

@@ -33,6 +33,15 @@ pub async fn person_for(pool: &PgPool, line_user_id: &str) -> Result<Option<Pers
     .await?)
 }
 
+/// All person slugs in rota order (what `我是 <slug>` accepts).
+pub async fn slugs(pool: &PgPool) -> Result<Vec<String>> {
+    Ok(
+        sqlx::query_scalar!("SELECT slug FROM persons ORDER BY rota_order")
+            .fetch_all(pool)
+            .await?,
+    )
+}
+
 /// Binds an unbound account to `slug`. The first account bound to a person
 /// becomes the one mentioned in pushes.
 pub async fn bind(pool: &PgPool, line_user_id: &str, slug: &str) -> Result<BindOutcome> {

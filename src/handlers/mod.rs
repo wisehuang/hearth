@@ -1,5 +1,7 @@
 //! Webhook entry point and event dispatch.
 
+pub mod commands;
+
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -8,7 +10,9 @@ use axum::http::{HeaderMap, StatusCode};
 
 use crate::AppState;
 use crate::line::client::Message;
-use crate::line::webhook::{Event, EventKind, Payload, Source, verify_signature};
+use crate::line::webhook::{
+    Event, EventKind, Message as InboundMessage, Payload, Source, verify_signature,
+};
 
 /// `POST /callback`. Verifies the signature on the raw body, then answers 200
 /// immediately and processes events in the background (tracked, so shutdown
@@ -63,8 +67,7 @@ async fn dispatch(state: Arc<AppState>, events: Vec<Event>) {
                         continue;
                     }
                 }
-                // Commands, postbacks and identity binding arrive in later steps.
-                tracing::info!(event_id = %event.webhook_event_id, kind = ?event.kind, "accepted event");
+                handle(&state, &event).await;
             }
             Route::Pair { group_id } => {
                 // The log line is the fallback if the reply fails.
@@ -80,6 +83,36 @@ async fn dispatch(state: Arc<AppState>, events: Vec<Event>) {
                 tracing::debug!(event_id = %event.webhook_event_id, "ignored event");
             }
         }
+    }
+}
+
+/// One event from the allowed group. Text messages go to the command layer;
+/// postbacks (Flex buttons) arrive in a later step.
+async fn handle(state: &AppState, event: &Event) {
+    let EventKind::Message {
+        message: InboundMessage::Text { text },
+    } = &event.kind
+    else {
+        tracing::debug!(event_id = %event.webhook_event_id, kind = ?event.kind, "no handler for event");
+        return;
+    };
+    let user_id = match &event.source {
+        Source::Group { user_id, .. } => user_id.as_deref(),
+        _ => None,
+    };
+    let reply = match commands::respond(state, user_id, text, jiff::Timestamp::now()).await {
+        Ok(Some(reply)) => reply,
+        Ok(None) => return,
+        Err(err) => {
+            tracing::error!(error = %err, event_id = %event.webhook_event_id, "command failed");
+            "出了點問題，請稍後再試".to_owned()
+        }
+    };
+    let Some(token) = &event.reply_token else {
+        return;
+    };
+    if let Err(err) = state.line.reply(token, &[Message::text(reply)]).await {
+        tracing::error!(error = %err, event_id = %event.webhook_event_id, "reply failed");
     }
 }
 

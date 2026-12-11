@@ -1,7 +1,7 @@
 # Map Postgres date/time types to jiff in `query!` macros (sqlx has no jiff
-# feature; jiff-sqlx provides the wrapper types). jiff-sqlx is added to
-# Cargo.toml with the first query that reads such a column.
+# feature; jiff-sqlx provides the wrapper types). Keys must match the type
+# names sqlx reports, which are uppercase for Postgres built-ins.
 [macros.type-overrides]
-'timestamptz' = "jiff_sqlx::Timestamp"
-'date' = "jiff_sqlx::Date"
-'time' = "jiff_sqlx::Time"
+'TIMESTAMPTZ' = "jiff_sqlx::Timestamp"
+'DATE' = "jiff_sqlx::Date"
+'TIME' = "jiff_sqlx::Time"

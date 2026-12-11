@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO chore_instances (chore_id, date, assignee_person_id) VALUES ($1, $2, $3)\n             ON CONFLICT (chore_id, date) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Date",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bee604ab7879e7126b0c5f15e1849abfcbc3f386adc46cbe380578eaa9d10efc"
+}

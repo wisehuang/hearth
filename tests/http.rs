@@ -29,6 +29,7 @@ fn state(db: PgPool, allowed_group_id: Option<&str>, line_base_url: &str) -> Arc
         allowed_group_id: allowed_group_id.map(Into::into),
         db,
         line: LineClient::with_base_url("tok".into(), line_base_url.into()),
+        tz: jiff::tz::TimeZone::get("Asia/Taipei").unwrap(),
         tasks: Default::default(),
     })
 }
@@ -151,4 +152,37 @@ async fn pairing_mode_replies_with_group_id_on_join() {
     state.tasks.close();
     state.tasks.wait().await;
     // `expect(1)` is verified when `line` drops.
+}
+
+#[sqlx::test]
+async fn group_command_gets_a_reply(pool: PgPool) {
+    let line = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v2/bot/message/reply"))
+        .and(body_json(json!({
+            "replyToken": "rt",
+            "messages": [{"type": "text", "text": hearth::handlers::commands::HELP}]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"sentMessages": []})))
+        .expect(1)
+        .mount(&line)
+        .await;
+
+    let state = state(pool, Some("C1"), &line.uri());
+    let event = json!({
+        "type": "message", "webhookEventId": "e-help", "replyToken": "rt",
+        "source": {"type": "group", "groupId": "C1", "userId": "U1"},
+        "message": {"type": "text", "id": "1", "text": "說明"}
+    });
+    // Delivered twice (LINE redelivery): answered once.
+    for _ in 0..2 {
+        let body = json!({"destination": "x", "events": [event.clone()]}).to_string();
+        let res = hearth::app(state.clone())
+            .oneshot(callback(&body, Some(&sign(&body))))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    state.tasks.close();
+    state.tasks.wait().await;
 }

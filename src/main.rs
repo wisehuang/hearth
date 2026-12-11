@@ -46,6 +46,7 @@ async fn main() -> Result<()> {
         allowed_group_id: config.allowed_group_id,
         db,
         line: hearth::line::client::LineClient::new(config.channel_access_token),
+        tz: config.tz,
         tasks: TaskTracker::new(),
     });
     axum::serve(listener, hearth::app(state.clone()))

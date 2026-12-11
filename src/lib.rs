@@ -20,6 +20,8 @@ pub struct AppState {
     pub allowed_group_id: Option<String>,
     pub db: PgPool,
     pub line: line::client::LineClient,
+    /// Business time zone (TZ_NAME) for "today" and displayed times.
+    pub tz: jiff::tz::TimeZone,
     /// Background work spawned after a webhook was already answered 200.
     /// LINE won't redeliver those events, so shutdown drains this tracker
     /// instead of aborting the tasks.

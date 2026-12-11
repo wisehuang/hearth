@@ -670,6 +670,7 @@ dependencies = [
  "hmac",
  "http-body-util",
  "jiff",
+ "jiff-sqlx",
  "reqwest",
  "serde",
  "serde_json",
@@ -989,6 +990,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
 dependencies = [
  "log",
+]
+
+[[package]]
+name = "jiff-sqlx"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4996ad290ff7f7081becdda47e28556fbebb81618c599eac5d09182b5a60e38"
+dependencies = [
+ "jiff",
+ "sqlx",
 ]
 
 [[package]]

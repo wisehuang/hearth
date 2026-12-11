@@ -1,0 +1,74 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, key, rotation, rota_start_date, rota_start_person_id FROM chores",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "chores",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "chores",
+            "name": "key"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "rotation",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "chores",
+            "name": "rotation"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "rota_start_date",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "chores",
+            "name": "rota_start_date"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "rota_start_person_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "chores",
+            "name": "rota_start_person_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "d0b8457ce8f30a13b4e60f0b098464439c1a96164b0b42407800ec6187147aa3"
+}

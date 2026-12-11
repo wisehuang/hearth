@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE memos SET done_at = now() WHERE id = $1 AND done_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ce68ddfeb1a1cee43cb891ee4324a185355ace7fe45ad0e855b3337831bce5f0"
+}
