@@ -25,6 +25,7 @@ hearth 今天：今天的輪值、提醒與備忘
 hearth 刷好了：今天的維妮刷牙完成
 hearth 記一下買飼料／hearth 備忘清單／hearth 完成 3
 hearth 明天 18:00 提醒我帶維妮看醫生／hearth 提醒清單／hearth 取消提醒 5
+hearth 每天 08:00 提醒吃藥：每天重複的提醒
 hearth 記住維妮對雞肉過敏／hearth 維妮對什麼過敏？
 hearth 記憶清單／hearth 忘記 ab12cd34
 hearth 額度：本月推播用量
@@ -199,7 +200,23 @@ async fn person_action(
                 }
             }
         }
-        Action::Reminder { at, text } => {
+        Action::Reminder {
+            at,
+            text,
+            daily: true,
+        } => {
+            let r = reminders::schedule_daily(pool, at.time(), &text, now, tz).await?;
+            format!(
+                "已設定提醒 #{}：{} {}（下一次 {}）\n每天都會推播一次，會用掉群組每月 {} 則免費訊息的一部分\n（取消：hearth 取消提醒 {}）",
+                r.id,
+                reminder_when(&r, now, tz),
+                r.text,
+                local_datetime_label(r.fire_at, now, tz),
+                quota::MONTHLY_FREE_MESSAGES,
+                r.id
+            )
+        }
+        Action::Reminder { at, text, .. } => {
             let fire_at = at.to_zoned_datetime(tz.clone())?.timestamp();
             let when = local_datetime_label(fire_at, now, tz);
             if fire_at <= now {
@@ -216,7 +233,7 @@ async fn person_action(
             CancelOutcome::Cancelled(r) => format!(
                 "已取消提醒 #{}：{} {}",
                 r.id,
-                local_datetime_label(r.fire_at, now, tz),
+                reminder_when(&r, now, tz),
                 r.text
             ),
             CancelOutcome::NotPending => format!("提醒 #{id} 已經送出或失效，無法取消"),
@@ -455,11 +472,20 @@ async fn reminder_list(state: &AppState, now: Timestamp) -> Result<String> {
         out.push_str(&format!(
             "\n#{} {} {}",
             r.id,
-            local_datetime_label(r.fire_at, now, &state.tz),
+            reminder_when(&r, now, &state.tz),
             r.text
         ));
     }
     Ok(out)
+}
+
+/// "每天 08:00" for a daily reminder, else its date and time.
+fn reminder_when(r: &reminders::Reminder, now: Timestamp, tz: &TimeZone) -> String {
+    if r.daily {
+        format!("每天 {}", hhmm(r.fire_at, tz))
+    } else {
+        local_datetime_label(r.fire_at, now, tz)
+    }
 }
 
 /// "12/18（五）18:00" in the business time zone, with the year in front
@@ -599,6 +625,7 @@ mod tests {
             Action::Reminder {
                 at: jiff::civil::date(2026, 12, 20).at(9, 0, 0, 0),
                 text: "x".into(),
+                daily: false,
             },
         ] {
             assert!(
@@ -654,6 +681,7 @@ mod tests {
             Action::Reminder {
                 at: jiff::civil::date(2026, 12, 13).at(9, 0, 0, 0),
                 text: "繳電費".into(),
+                daily: false,
             },
         )
         .await;
@@ -667,10 +695,29 @@ mod tests {
             Action::Reminder {
                 at: jiff::civil::date(2026, 12, 12).at(9, 0, 0, 0),
                 text: "x".into(),
+                daily: false,
             },
         )
         .await;
         assert_eq!(past, "12/12（六）09:00 已經過了，要改成什麼時候？");
+
+        // Daily at a time already past today starts tomorrow, not an error.
+        let daily = act(
+            &s,
+            Some("Uj"),
+            Action::Reminder {
+                at: jiff::civil::date(2026, 12, 12).at(9, 0, 0, 0),
+                text: "吃藥".into(),
+                daily: true,
+            },
+        )
+        .await;
+        assert!(
+            daily.contains("：每天 09:00 吃藥（下一次 12/13（日）09:00）"),
+            "{daily}"
+        );
+        let list = act(&s, None, Action::ListReminders).await;
+        assert!(list.contains(" 每天 09:00 吃藥"), "{list}");
     }
 
     #[sqlx::test]

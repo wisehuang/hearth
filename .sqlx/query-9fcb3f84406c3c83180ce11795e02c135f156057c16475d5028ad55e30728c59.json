@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO push_log (sent_at, kind, recipients)\n             SELECT '2026-12-01 00:00:00+00', 'reminder', 1 FROM generate_series(1, 30)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "9fcb3f84406c3c83180ce11795e02c135f156057c16475d5028ad55e30728c59"
+}

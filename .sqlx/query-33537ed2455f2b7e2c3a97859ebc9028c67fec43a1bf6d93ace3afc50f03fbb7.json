@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO scheduled_pushes (kind, fire_at, payload) VALUES ('daily_reminder', $1, $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "33537ed2455f2b7e2c3a97859ebc9028c67fec43a1bf6d93ace3afc50f03fbb7"
+}

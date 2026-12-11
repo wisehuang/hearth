@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id AS \"id!\", fire_at AS \"fire_at!\", text AS \"text!\", daily AS \"daily!\"\n           FROM (\n               SELECT id, fire_at, payload->>'text' AS text, false AS daily\n               FROM scheduled_pushes\n               WHERE kind = 'reminder' AND sent_at IS NULL AND failed_at IS NULL AND deferred_at IS NULL\n               UNION ALL\n               SELECT id, next_fire_at, text, true FROM daily_reminders\n           ) r\n           ORDER BY fire_at, id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "fire_at!",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "text!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "daily!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "15f4b421fe8590e0ce93eef8342c48cb48f55c8e261aa9f6a13f430c37a6baa6"
+}

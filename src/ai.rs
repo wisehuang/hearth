@@ -53,10 +53,12 @@ pub enum Action {
     },
     /// Today's brushing is done.
     Brushed,
-    /// Push `text` to the group at local time `at` (business time zone).
+    /// Push `text` to the group at local time `at` (business time zone);
+    /// if `daily`, every day at `at`'s time of day.
     Reminder {
         at: DateTime,
         text: String,
+        daily: bool,
     },
     CancelReminder {
         id: i64,
@@ -172,9 +174,9 @@ fn instructions(now: Timestamp, tz: &TimeZone) -> String {
          - memo：記一筆沒有時間的待辦事項。text 是內容（例：記一下買飼料）\n\
          - list_memos：列出待辦備忘\n\
          - complete_memo：完成某筆備忘。id 是備忘編號（例：完成 3、#3 做完了）\n\
-         - reminder：在指定時間推播提醒到群組。remind_at 用當地時間 YYYY-MM-DDTHH:MM；text 是要提醒的事，簡短、保留原意\n\
-         - list_reminders：列出還沒送出的提醒\n\
-         - cancel_reminder：取消提醒。id 是提醒編號\n\
+         - reminder：在指定時間推播提醒到群組。remind_at 用當地時間 YYYY-MM-DDTHH:MM；text 是要提醒的事，簡短、保留原意。「每天」重複的提醒 daily 填 true，remind_at 填下一次的時間（例：每天早上 8 點提醒吃藥）；其他重複方式（每週、平日、每月…）還不支援，用 clarify 說明只能設單次或每天\n\
+         - list_reminders：列出還沒送出的提醒（含每天的提醒）\n\
+         - cancel_reminder：取消提醒（每天的提醒取消後就不再提醒）。id 是提醒編號\n\
          - remember：說話者**明確要求記住**的事實（例：記住維妮對雞肉過敏）。text 寫成完整一句\n\
          - answer：詢問以前記住的事（例：維妮對什麼過敏？）。text 是問題\n\
          - list_memories：列出記住的事（例：你記得什麼）\n\
@@ -184,7 +186,7 @@ fn instructions(now: Timestamp, tz: &TimeZone) -> String {
          - whoami：問自己綁定的是誰\n\
          - help：問能做什麼、怎麼用，或只打招呼\n\
          - clarify：資訊不足、時間不明確（例如只說「晚上」沒說幾點）、時間已過去、要完成或取消卻沒給編號、分不清是待辦還是要記住的事，或不屬於以上任何動作。question 用繁體中文簡短回問或說明能做什麼\n\
-         規則：時間和編號必須來自最後一則訊息或前面對話中明確出現的內容，不要猜；「早上/下午/晚上」沒有明確幾點就 clarify。「我是說…」不是 bind。沒用到的欄位填 null（text 填空字串）。"
+         規則：時間和編號必須來自最後一則訊息或前面對話中明確出現的內容，不要猜；「早上/下午/晚上」沒有明確幾點就 clarify。「我是說…」不是 bind。沒用到的欄位填 null（text 填空字串，daily 填 false）。"
     )
 }
 
@@ -202,6 +204,10 @@ fn schema() -> Value {
                 "type": ["string", "null"],
                 "description": "Local time YYYY-MM-DDTHH:MM, only for reminder"
             },
+            "daily": {
+                "type": "boolean",
+                "description": "Repeat every day at remind_at's time; only for reminder"
+            },
             "id": {
                 "type": ["integer", "null"],
                 "description": "Memo or reminder number, only for complete_memo / cancel_reminder"
@@ -209,7 +215,7 @@ fn schema() -> Value {
             "text": {"type": "string", "description": "Content, fact, question, forget target or name; empty when unused"},
             "question": {"type": ["string", "null"], "description": "Only for clarify"}
         },
-        "required": ["action", "remind_at", "id", "text", "question"],
+        "required": ["action", "remind_at", "daily", "id", "text", "question"],
         "additionalProperties": false
     })
 }
@@ -251,6 +257,9 @@ fn parse_action(json_text: &str) -> Result<Action> {
     struct Raw {
         action: String,
         remind_at: Option<String>,
+        // Defaulted so a reply from before the field existed still parses.
+        #[serde(default)]
+        daily: bool,
         id: Option<i64>,
         text: String,
         question: Option<String>,
@@ -290,7 +299,11 @@ fn parse_action(json_text: &str) -> Result<Action> {
             .as_deref()
             .map(|s| DateTime::strptime("%Y-%m-%dT%H:%M", s))
         {
-            Some(Ok(at)) if has_text => Action::Reminder { at, text },
+            Some(Ok(at)) if has_text => Action::Reminder {
+                at,
+                text,
+                daily: raw.daily,
+            },
             _ => unclear(),
         },
         "clarify" => match raw.question.map(|q| q.trim().to_owned()) {
@@ -362,7 +375,8 @@ mod tests {
             action,
             Action::Reminder {
                 at: date(2026, 12, 18).at(18, 0, 0, 0),
-                text: "帶維妮看醫生".into()
+                text: "帶維妮看醫生".into(),
+                daily: false
             }
         );
 
@@ -419,6 +433,17 @@ mod tests {
         assert_eq!(
             p(raw("complete_memo", "", Some(3), None)),
             Action::CompleteMemo { id: 3 }
+        );
+        assert_eq!(
+            p(
+                json!({"action": "reminder", "remind_at": "2026-12-12T08:00", "daily": true,
+                     "id": null, "text": "吃藥", "question": null})
+            ),
+            Action::Reminder {
+                at: date(2026, 12, 12).at(8, 0, 0, 0),
+                text: "吃藥".into(),
+                daily: true
+            }
         );
         assert_eq!(
             p(raw("cancel_reminder", "", Some(5), None)),

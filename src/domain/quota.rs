@@ -10,7 +10,9 @@ pub const MONTHLY_FREE_MESSAGES: i64 = 200;
 /// Decision 2026-12-11: at most this many reminder pushes a month.
 pub const MONTHLY_REMINDER_PUSHES: i64 = 30;
 
-/// Push kinds that count as reminders (capped, deferrable).
+/// Push kinds that count as reminders (capped, deferrable). Daily reminders
+/// ('daily_reminder') are left out on purpose (decision 2026-12-11): one
+/// alone would use the whole cap, so only the 200-message limit holds them.
 pub const REMINDER_KINDS: [&str; 2] = ["reminder", "chore_reminder"];
 
 #[derive(Debug, PartialEq)]

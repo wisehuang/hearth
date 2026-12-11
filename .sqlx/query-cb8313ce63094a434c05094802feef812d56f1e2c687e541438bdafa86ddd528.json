@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE daily_reminders SET next_fire_at = $3 WHERE id = $1 AND next_fire_at = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cb8313ce63094a434c05094802feef812d56f1e2c687e541438bdafa86ddd528"
+}

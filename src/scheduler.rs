@@ -1,5 +1,5 @@
 //! In-process scheduler (PLAN §4 排程): a 60-second tick that creates today's
-//! chores, queues overdue-chore reminders, and delivers due pushes.
+//! chores, queues overdue-chore and daily reminders, and delivers due pushes.
 //!
 //! Every push goes through `scheduled_pushes`. Delivery claims a row with a
 //! short lease and reuses one LINE retry key per row, so a crash after
@@ -16,8 +16,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
 use crate::domain::chores::{self, local_date};
-use crate::domain::conversation;
 use crate::domain::quota::{self, Gate};
+use crate::domain::{conversation, reminders};
 use crate::line::client::Message;
 
 const TICK: Duration = Duration::from_secs(60);
@@ -70,6 +70,7 @@ pub async fn tick(state: &AppState, now: Timestamp) -> Result<()> {
     let today = local_date(now, &state.tz);
     chores::ensure_day(&state.db, today).await?;
     enqueue_chore_reminders(state, today, now).await?;
+    reminders::enqueue_daily(&state.db, now, &state.tz).await?;
     deliver_due(state, now).await?;
     // Redeliveries arrive within minutes; a week of ids is plenty.
     sqlx::query!(
@@ -480,6 +481,67 @@ mod tests {
                 .await
                 .unwrap();
         assert!(deferred, "shown in the 「今天」 reply instead");
+    }
+
+    #[sqlx::test]
+    async fn daily_reminder_fires_once_a_day_until_cancelled(pool: PgPool) {
+        // The monthly reminder cap is already reached; daily ones are exempt.
+        sqlx::query!(
+            "INSERT INTO push_log (sent_at, kind, recipients)
+             SELECT '2026-12-01 00:00:00+00', 'reminder', 1 FROM generate_series(1, 30)"
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let server = line(200).await;
+        let s = state(pool.clone(), &server, Some("C1"));
+        // Set 12/12 09:00 Taipei for 08:00 daily: first push 12/13 08:00 = 00:00Z.
+        let r = reminders::schedule_daily(
+            &pool,
+            jiff::civil::time(8, 0, 0, 0),
+            "吃藥",
+            ts("2026-12-12T01:00:00Z"),
+            &s.tz,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.fire_at, ts("2026-12-13T00:00:00Z"));
+
+        tick(&s, ts("2026-12-12T23:59:00Z")).await.unwrap();
+        assert!(pushes(&server).await.is_empty(), "not before 08:00");
+        tick(&s, ts("2026-12-13T00:00:10Z")).await.unwrap();
+        tick(&s, ts("2026-12-13T00:00:40Z")).await.unwrap();
+        let sent = pushes(&server).await;
+        assert_eq!(sent.len(), 1, "once on day 1");
+        assert_eq!(
+            body(&sent[0])["messages"][0],
+            json!({"type": "text", "text": "吃藥"})
+        );
+        tick(&s, ts("2026-12-14T00:01:00Z")).await.unwrap();
+        assert_eq!(pushes(&server).await.len(), 2, "once on day 2");
+        let daily_logged = sqlx::query_scalar!(
+            r#"SELECT COUNT(*) AS "n!" FROM push_log WHERE kind = 'daily_reminder'"#
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(daily_logged, 2);
+
+        // Down from 12/14 until 12/16 09:00: 12/15's is skipped (no catch-up
+        // burst), 12/16's goes out an hour late, then back on schedule.
+        tick(&s, ts("2026-12-16T01:00:00Z")).await.unwrap();
+        let sent = pushes(&server).await;
+        assert_eq!(sent.len(), 3);
+        tick(&s, ts("2026-12-16T01:01:00Z")).await.unwrap();
+        tick(&s, ts("2026-12-17T00:00:00Z")).await.unwrap();
+        assert_eq!(pushes(&server).await.len(), 4);
+
+        assert!(matches!(
+            reminders::cancel(&pool, r.id).await.unwrap(),
+            reminders::CancelOutcome::Cancelled(_)
+        ));
+        tick(&s, ts("2026-12-18T00:00:00Z")).await.unwrap();
+        assert_eq!(pushes(&server).await.len(), 4, "stopped");
     }
 
     // 2026-12-12 is Vicky's brushing day; due 21:30 Taipei = 13:30Z.
