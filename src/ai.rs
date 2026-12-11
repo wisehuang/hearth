@@ -1,9 +1,11 @@
 //! Natural-language input parsing via the OpenAI Responses API.
 //!
-//! The model only *interprets* a message into one structured intent; it never
-//! writes anything itself. Strict Structured Outputs guarantee the JSON shape,
-//! and the result is validated again here (time format, non-empty text), so
-//! anything unclear becomes a clarifying question instead of a guess.
+//! Every message addressed to the bot is turned into exactly one [`Action`]
+//! here; there are no fixed command words. The model only *interprets*; it
+//! never writes anything itself (the handlers execute the action). Strict
+//! Structured Outputs guarantee the JSON shape, and the result is validated
+//! again here (time format, ids, non-empty text), so anything unclear becomes
+//! a clarifying question instead of a guess.
 
 use std::time::Duration;
 
@@ -25,15 +27,49 @@ pub struct AiClient {
     model: String,
 }
 
+/// What the bot should do with an addressed message.
 #[derive(Debug, PartialEq)]
-pub enum Intent {
+pub enum Action {
+    /// Today's chores, held-back reminders and memos.
+    Today,
+    ListMemos,
+    ListReminders,
+    ListMemories,
+    Quota,
+    Help,
+    WhoAmI,
+    /// The speaker says which person they are (slug, lowercase ASCII).
+    Bind {
+        slug: String,
+    },
+    /// A to-do without a time.
+    AddMemo {
+        text: String,
+    },
+    CompleteMemo {
+        id: i64,
+    },
+    /// Today's brushing is done.
+    Brushed,
     /// Push `text` to the group at local time `at` (business time zone).
     Reminder {
         at: DateTime,
         text: String,
     },
-    Memo {
+    CancelReminder {
+        id: i64,
+    },
+    /// Store a fact the speaker explicitly asked to be remembered.
+    Remember {
         text: String,
+    },
+    /// A question to answer from remembered facts.
+    Answer {
+        question: String,
+    },
+    /// Forget a remembered fact: an id from 記憶清單, or a description.
+    Forget {
+        target: String,
     },
     /// Not enough information (or not a supported request): ask back.
     Clarify {
@@ -61,14 +97,14 @@ impl AiClient {
 
     /// Interprets `text` said by `speaker`. The model is told the full local
     /// date (with year and weekday) and zone of `now`, so it can resolve
-    /// "明天晚上六點" without guessing; `Intent::Reminder` times are in `tz`.
+    /// "明天晚上六點" without guessing; `Action::Reminder` times are in `tz`.
     pub async fn interpret(
         &self,
         text: &str,
         speaker: &str,
         now: Timestamp,
         tz: &TimeZone,
-    ) -> Result<Intent> {
+    ) -> Result<Action> {
         let body = json!({
             "model": self.model,
             "instructions": instructions(now, tz),
@@ -78,7 +114,7 @@ impl AiClient {
             "reasoning": {"effort": "low"},
             "text": {"format": {
                 "type": "json_schema",
-                "name": "hearth_intent",
+                "name": "hearth_action",
                 "strict": true,
                 "schema": schema(),
             }},
@@ -97,7 +133,7 @@ impl AiClient {
             bail!("OpenAI API {status}: {body}");
         }
         let response: Value = res.json().await.context("OpenAI response is not JSON")?;
-        parse_intent(&output_text(&response)?)
+        parse_action(&output_text(&response)?)
     }
 }
 
@@ -108,13 +144,27 @@ fn instructions(now: Timestamp, tz: &TimeZone) -> String {
     let now_local = z.strftime("%Y-%m-%d %A %H:%M");
     let zone = tz.iana_name().unwrap_or("local time");
     format!(
-        "你是家用 LINE bot「hearth」的輸入解析器，只負責把一句話轉成一個動作。\n\
+        "你是家用 LINE bot「hearth」的輸入解析器：使用者對 bot 說了一句話，你只負責判斷要做哪一個動作。\n\
          現在時間（{zone}）：{now_local}。\n\
-         動作：\n\
-         - reminder：在指定時間推播提醒到家庭群組。remind_at 用當地時間 YYYY-MM-DDTHH:MM；text 是要提醒的事，簡短、保留原意。\n\
-         - memo：記一筆沒有時間的待辦備忘。text 是備忘內容。\n\
-         - clarify：資訊不足、時間不明確（例如只說「晚上」沒說幾點）、時間已過去，或不是提醒/備忘的請求時使用；question 用繁體中文簡短回問或說明能做什麼。\n\
-         規則：不要猜測時間；「早上/下午/晚上」沒有明確幾點就 clarify。沒用到的欄位填 null（text 填空字串）。"
+         動作（action）與欄位：\n\
+         - today：看今天的輪值、提醒、備忘（例：今天、今天要做什麼）\n\
+         - brushed：今天的維妮刷牙做完了（例：刷了、刷好牙了）\n\
+         - memo：記一筆沒有時間的待辦事項。text 是內容（例：記一下買飼料）\n\
+         - list_memos：列出待辦備忘\n\
+         - complete_memo：完成某筆備忘。id 是備忘編號（例：完成 3、#3 做完了）\n\
+         - reminder：在指定時間推播提醒到群組。remind_at 用當地時間 YYYY-MM-DDTHH:MM；text 是要提醒的事，簡短、保留原意\n\
+         - list_reminders：列出還沒送出的提醒\n\
+         - cancel_reminder：取消提醒。id 是提醒編號\n\
+         - remember：說話者**明確要求記住**的事實（例：記住維妮對雞肉過敏）。text 寫成完整一句\n\
+         - answer：詢問以前記住的事（例：維妮對什麼過敏？）。text 是問題\n\
+         - list_memories：列出記住的事（例：你記得什麼）\n\
+         - forget：刪除一件記住的事。text 是代號（例：ab12cd34）或那件事的描述\n\
+         - quota：本月推播用量\n\
+         - bind：說話者明確表明自己是誰（例：我是 vicky）。text 是名字（英文小寫）\n\
+         - whoami：問自己綁定的是誰\n\
+         - help：問能做什麼、怎麼用，或只打招呼\n\
+         - clarify：資訊不足、時間不明確（例如只說「晚上」沒說幾點）、時間已過去、要完成或取消卻沒給編號、分不清是待辦還是要記住的事，或不屬於以上任何動作。question 用繁體中文簡短回問或說明能做什麼\n\
+         規則：不要猜測時間或編號；「早上/下午/晚上」沒有明確幾點就 clarify。「我是說…」不是 bind。沒用到的欄位填 null（text 填空字串）。"
     )
 }
 
@@ -122,15 +172,24 @@ fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["reminder", "memo", "clarify"]},
+            "action": {"type": "string", "enum": [
+                "today", "brushed", "memo", "list_memos", "complete_memo",
+                "reminder", "list_reminders", "cancel_reminder",
+                "remember", "answer", "list_memories", "forget",
+                "quota", "bind", "whoami", "help", "clarify"
+            ]},
             "remind_at": {
                 "type": ["string", "null"],
                 "description": "Local time YYYY-MM-DDTHH:MM, only for reminder"
             },
-            "text": {"type": "string", "description": "Reminder or memo content; empty for clarify"},
+            "id": {
+                "type": ["integer", "null"],
+                "description": "Memo or reminder number, only for complete_memo / cancel_reminder"
+            },
+            "text": {"type": "string", "description": "Content, fact, question, forget target or name; empty when unused"},
             "question": {"type": ["string", "null"], "description": "Only for clarify"}
         },
-        "required": ["action", "remind_at", "text", "question"],
+        "required": ["action", "remind_at", "id", "text", "question"],
         "additionalProperties": false
     })
 }
@@ -165,35 +224,57 @@ fn output_text(response: &Value) -> Result<String> {
     bail!("no output_text in OpenAI response")
 }
 
-/// Validates the model's JSON into an [`Intent`]. Bad or missing fields turn
+/// Validates the model's JSON into an [`Action`]. Bad or missing fields turn
 /// into a clarifying question rather than an error the user can't act on.
-fn parse_intent(json_text: &str) -> Result<Intent> {
+fn parse_action(json_text: &str) -> Result<Action> {
     #[derive(Deserialize)]
     struct Raw {
         action: String,
         remind_at: Option<String>,
+        id: Option<i64>,
         text: String,
         question: Option<String>,
     }
-    let raw: Raw = serde_json::from_str(json_text).context("intent JSON does not match schema")?;
+    let raw: Raw = serde_json::from_str(json_text).context("action JSON does not match schema")?;
     let text = raw.text.trim().to_owned();
+    let id = raw.id.filter(|&id| id > 0);
     let unclear = || {
-        Intent::Clarify {
-        question: "我不太確定要記什麼或什麼時間，可以說清楚一點嗎？（例：hearth 12/18 18:00 提醒帶維妮看醫生）".into(),
+        Action::Clarify {
+        question: "我不太確定你要我做什麼，可以說清楚一點嗎？（例：hearth 今天、hearth 12/18 18:00 提醒帶維妮看醫生）".into(),
     }
     };
+    let has_text = !text.is_empty();
     Ok(match raw.action.as_str() {
+        "today" => Action::Today,
+        "brushed" => Action::Brushed,
+        "list_memos" => Action::ListMemos,
+        "list_reminders" => Action::ListReminders,
+        "list_memories" => Action::ListMemories,
+        "quota" => Action::Quota,
+        "whoami" => Action::WhoAmI,
+        "help" => Action::Help,
+        "memo" if has_text => Action::AddMemo { text },
+        "remember" if has_text => Action::Remember { text },
+        "answer" if has_text => Action::Answer { question: text },
+        "forget" if has_text => Action::Forget { target: text },
+        "complete_memo" => id.map_or_else(unclear, |id| Action::CompleteMemo { id }),
+        "cancel_reminder" => id.map_or_else(unclear, |id| Action::CancelReminder { id }),
+        // Slugs are ASCII (persons.slug); anything else is not a name we know.
+        "bind" if has_text && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => {
+            Action::Bind {
+                slug: text.to_ascii_lowercase(),
+            }
+        }
         "reminder" => match raw
             .remind_at
             .as_deref()
             .map(|s| DateTime::strptime("%Y-%m-%dT%H:%M", s))
         {
-            Some(Ok(at)) if !text.is_empty() => Intent::Reminder { at, text },
+            Some(Ok(at)) if has_text => Action::Reminder { at, text },
             _ => unclear(),
         },
-        "memo" if !text.is_empty() => Intent::Memo { text },
         "clarify" => match raw.question.map(|q| q.trim().to_owned()) {
-            Some(q) if !q.is_empty() => Intent::Clarify { question: q },
+            Some(q) if !q.is_empty() => Action::Clarify { question: q },
             _ => unclear(),
         },
         _ => unclear(),
@@ -207,13 +288,13 @@ mod tests {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    fn completed(intent: Value) -> Value {
+    fn completed(action: Value) -> Value {
         json!({
             "status": "completed",
             "output": [
                 {"type": "reasoning", "id": "rs_1", "summary": []},
                 {"type": "message", "role": "assistant", "content": [
-                    {"type": "output_text", "text": intent.to_string(), "annotations": []}
+                    {"type": "output_text", "text": action.to_string(), "annotations": []}
                 ]}
             ]
         })
@@ -225,15 +306,17 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/v1/responses"))
             .and(header("authorization", "Bearer sk-test"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(completed(json!({
-                "action": "reminder", "remind_at": "2026-12-18T18:00",
-                "text": "帶維妮看醫生", "question": null
-            }))))
+            .respond_with(ResponseTemplate::new(200).set_body_json(completed(raw(
+                "reminder",
+                "帶維妮看醫生",
+                None,
+                Some("2026-12-18T18:00"),
+            ))))
             .expect(1)
             .mount(&server)
             .await;
         let ai = AiClient::with_base_url("sk-test".into(), DEFAULT_MODEL.into(), server.uri());
-        let intent = ai
+        let action = ai
             .interpret(
                 "12/18 晚上六點提醒我帶維妮看醫生",
                 "Jonathan",
@@ -243,8 +326,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            intent,
-            Intent::Reminder {
+            action,
+            Action::Reminder {
                 at: date(2026, 12, 18).at(18, 0, 0, 0),
                 text: "帶維妮看醫生".into()
             }
@@ -264,29 +347,94 @@ mod tests {
         );
     }
 
+    /// Model output with every schema field; unused ones null/empty.
+    fn raw(action: &str, text: &str, id: Option<i64>, remind_at: Option<&str>) -> Value {
+        json!({"action": action, "remind_at": remind_at, "id": id, "text": text, "question": null})
+    }
+
     #[test]
-    fn parse_intent_validates_fields() {
-        let p = |v: Value| parse_intent(&v.to_string()).unwrap();
+    fn parse_action_maps_every_action() {
+        let p = |v: Value| parse_action(&v.to_string()).unwrap();
+        assert_eq!(p(raw("today", "", None, None)), Action::Today);
+        assert_eq!(p(raw("brushed", "", None, None)), Action::Brushed);
+        assert_eq!(p(raw("list_memos", "", None, None)), Action::ListMemos);
         assert_eq!(
-            p(json!({"action": "memo", "remind_at": null, "text": " 買飼料 ", "question": null})),
-            Intent::Memo {
+            p(raw("list_reminders", "", None, None)),
+            Action::ListReminders
+        );
+        assert_eq!(
+            p(raw("list_memories", "", None, None)),
+            Action::ListMemories
+        );
+        assert_eq!(p(raw("quota", "", None, None)), Action::Quota);
+        assert_eq!(p(raw("whoami", "", None, None)), Action::WhoAmI);
+        assert_eq!(p(raw("help", "", None, None)), Action::Help);
+        assert_eq!(
+            p(raw("memo", " 買飼料 ", None, None)),
+            Action::AddMemo {
                 text: "買飼料".into()
             }
         );
         assert_eq!(
-            p(json!({"action": "clarify", "remind_at": null, "text": "", "question": "幾點？"})),
-            Intent::Clarify {
+            p(raw("complete_memo", "", Some(3), None)),
+            Action::CompleteMemo { id: 3 }
+        );
+        assert_eq!(
+            p(raw("cancel_reminder", "", Some(5), None)),
+            Action::CancelReminder { id: 5 }
+        );
+        assert_eq!(
+            p(raw("bind", "Vicky", None, None)),
+            Action::Bind {
+                slug: "vicky".into()
+            }
+        );
+        assert_eq!(
+            p(raw("remember", "維妮對雞肉過敏", None, None)),
+            Action::Remember {
+                text: "維妮對雞肉過敏".into()
+            }
+        );
+        assert_eq!(
+            p(raw("answer", "維妮對什麼過敏？", None, None)),
+            Action::Answer {
+                question: "維妮對什麼過敏？".into()
+            }
+        );
+        assert_eq!(
+            p(raw("forget", "ab12cd34", None, None)),
+            Action::Forget {
+                target: "ab12cd34".into()
+            }
+        );
+        assert_eq!(
+            p(
+                json!({"action": "clarify", "remind_at": null, "id": null, "text": "", "question": "幾點？"})
+            ),
+            Action::Clarify {
                 question: "幾點？".into()
             }
         );
-        // Malformed time, missing time, blank text: ask instead of guessing.
+    }
+
+    #[test]
+    fn parse_action_asks_instead_of_guessing() {
+        let p = |v: Value| parse_action(&v.to_string()).unwrap();
         for bad in [
-            json!({"action": "reminder", "remind_at": "明天晚上", "text": "x", "question": null}),
-            json!({"action": "reminder", "remind_at": null, "text": "x", "question": null}),
-            json!({"action": "reminder", "remind_at": "2026-12-18T18:00", "text": " ", "question": null}),
-            json!({"action": "memo", "remind_at": null, "text": "", "question": null}),
+            raw("reminder", "x", None, Some("明天晚上")),
+            raw("reminder", "x", None, None),
+            raw("reminder", " ", None, Some("2026-12-18T18:00")),
+            raw("memo", "", None, None),
+            raw("remember", " ", None, None),
+            raw("answer", "", None, None),
+            raw("forget", "", None, None),
+            raw("complete_memo", "", None, None),
+            raw("cancel_reminder", "", Some(0), None),
+            raw("bind", "維琪", None, None),
+            raw("bind", "", None, None),
+            raw("nonsense", "", None, None),
         ] {
-            assert!(matches!(p(bad.clone()), Intent::Clarify { .. }), "{bad}");
+            assert!(matches!(p(bad.clone()), Action::Clarify { .. }), "{bad}");
         }
     }
 

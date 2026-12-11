@@ -87,9 +87,9 @@ async fn dispatch(state: Arc<AppState>, events: Vec<Event>) {
     }
 }
 
-/// One event from the allowed group. Text is a command if it matches one
-/// exactly; otherwise, if addressed to the bot ("hearth …" or @-mention), it
-/// goes to the AI; anything else is chat. Postbacks are 「今天」 button taps.
+/// One event from the allowed group. Text addressed to the bot ("hearth …"
+/// or @-mention) goes to the AI, which picks the action; anything else is
+/// chat and stays local. Postbacks are 「今天」 button taps.
 async fn handle(state: &AppState, event: &Event) {
     let user_id = match &event.source {
         Source::Group { user_id, .. } => user_id.as_deref(),
@@ -103,12 +103,10 @@ async fn handle(state: &AppState, event: &Event) {
         EventKind::Message {
             message: message @ InboundMessage::Text { text, .. },
         } => match assistant::trigger(text, message.mentions_bot()) {
-            Some(request) if commands::parse(text).is_none() => {
-                assistant::respond(state, user_id, request, now)
-                    .await
-                    .map(|r| Some(Message::text(r)))
-            }
-            _ => commands::respond(state, user_id, text, now).await,
+            Some(request) => assistant::respond(state, user_id, request, now)
+                .await
+                .map(Some),
+            None => Ok(commands::bind_prompt_once(state, user_id).await),
         },
         _ => {
             tracing::debug!(event_id = %event.webhook_event_id, kind = ?event.kind, "no handler for event");

@@ -14,6 +14,10 @@ pub struct Config {
     /// Natural-language input is disabled without it.
     pub openai_api_key: Option<String>,
     pub openai_model: String,
+    /// Long-term memory (Mem0) is disabled without it.
+    pub mem0_api_key: Option<String>,
+    /// Defaults to the Mem0 Platform (https://api.mem0.ai).
+    pub mem0_base_url: Option<String>,
     /// `ACCOUNT_MAP_OVERRIDE`: (line_user_id, person slug) pairs, the only way
     /// to rebind an already-bound account. Applied at startup.
     pub account_overrides: Vec<(String, String)>,
@@ -53,6 +57,8 @@ impl Config {
         let openai_api_key = get("OPENAI_API_KEY");
         let openai_model =
             get("OPENAI_MODEL").unwrap_or_else(|| crate::ai::DEFAULT_MODEL.to_owned());
+        let mem0_api_key = get("MEM0_API_KEY");
+        let mem0_base_url = get("MEM0_BASE_URL");
         let database_url = get("DATABASE_URL").context("DATABASE_URL is required")?;
 
         // JSON object {"U...": "jonathan"}. Slugs are checked against the DB
@@ -96,6 +102,8 @@ impl Config {
             database_url,
             openai_api_key,
             openai_model,
+            mem0_api_key,
+            mem0_base_url,
             account_overrides,
             allowed_group_id,
             tz,

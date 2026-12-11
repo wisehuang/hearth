@@ -1,8 +1,9 @@
-//! Text commands (PLAN §4, §8), answered with free replies.
+//! Executes the [`Action`] the AI picked for a message addressed to the bot
+//! (PLAN §4, §8), answered with free replies, plus 「今天」 button taps.
 //!
-//! Commands must match the whole message, so ordinary chat ("記得帶維妮…",
-//! "我是說…") never triggers them. Identity rules: read-only commands work
-//! for anyone; commands that record who did something need a bound account.
+//! Identity rules, checked per action: reading works for anyone; actions
+//! that record who did something (or change shared state) need a bound
+//! account. Binding itself is an action, so unbound speakers reach the AI.
 
 use anyhow::Result;
 use jiff::civil::Weekday;
@@ -11,119 +12,62 @@ use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 
 use crate::AppState;
+use crate::ai::Action;
 use crate::domain::chores::{self, local_date};
 use crate::domain::identity::{self, BindOutcome, Person};
 use crate::domain::reminders::{self, CancelOutcome};
 use crate::domain::{memos, quota};
 use crate::line::client::Message;
+use crate::memory::{self, ForgetOutcome};
 
-#[derive(Debug, PartialEq)]
-pub enum Command {
-    Today,
-    AddMemo(String),
-    ListMemos,
-    CompleteMemo(i64),
-    Brushed,
-    Quota,
-    ListReminders,
-    CancelReminder(i64),
-    Help,
-    Bind(String),
-    WhoAmI,
-}
+pub const HELP: &str = "跟我說話請用「hearth」開頭（或 @我），直接用說的，例如：
+hearth 今天：今天的輪值、提醒與備忘
+hearth 刷好了：今天的維妮刷牙完成
+hearth 記一下買飼料／hearth 備忘清單／hearth 完成 3
+hearth 明天 18:00 提醒我帶維妮看醫生／hearth 提醒清單／hearth 取消提醒 5
+hearth 記住維妮對雞肉過敏／hearth 維妮對什麼過敏？
+hearth 記憶清單／hearth 忘記 ab12cd34
+hearth 額度：本月推播用量
+hearth 我是 vicky：綁定帳號／hearth 我是誰";
 
-pub const HELP: &str = "指令：
-今天／今日：今天的輪值與待辦備忘
-記 <內容>：新增備忘
-清單：列出待辦備忘
-完成 <編號>：完成備忘（例：完成 3）
-刷了：今天的維妮刷牙完成
-額度：本月推播用量
-提醒清單：還沒送出的提醒
-取消提醒 <編號>：取消提醒
-hearth <一句話>：用說的設定提醒或備忘（例：hearth 明天 18:00 提醒我帶維妮看醫生）
-我是 <名字>：綁定帳號（例：我是 vicky）
-我是誰：查看綁定";
+pub(crate) const NO_USER_ID: &str =
+    "LINE 沒有提供你的帳號資訊，無法辨識是誰。請更新 LINE App 後再試。";
+const MEMORY_OFF: &str = "記憶功能尚未設定（缺少 MEM0_API_KEY）";
+const MEMORY_DOWN: &str = "記憶功能暫時無法使用，請稍後再試";
+/// How many remembered facts an answer (or a forget-by-description) lists.
+const MEMORY_TOP_K: u32 = 3;
 
-pub fn parse(text: &str) -> Option<Command> {
-    let t = text.trim();
-    match t {
-        "今天" | "今日" => return Some(Command::Today),
-        "清單" => return Some(Command::ListMemos),
-        "刷了" => return Some(Command::Brushed),
-        "額度" => return Some(Command::Quota),
-        "提醒清單" => return Some(Command::ListReminders),
-        "說明" => return Some(Command::Help),
-        "我是誰" => return Some(Command::WhoAmI),
-        _ => {}
-    }
-    // "記 <內容>" needs a space after 記, otherwise "記得…" would be a memo.
-    if let Some(rest) = t.strip_prefix('記')
-        && rest.starts_with(char::is_whitespace)
-    {
-        return Some(Command::AddMemo(rest.trim().to_owned()));
-    }
-    if let Some(rest) = t.strip_prefix("取消提醒")
-        && let Ok(id) = rest.trim().trim_start_matches('#').parse()
-    {
-        return Some(Command::CancelReminder(id));
-    }
-    if let Some(rest) = t.strip_prefix("完成")
-        && let Ok(id) = rest.trim().trim_start_matches('#').parse()
-    {
-        return Some(Command::CompleteMemo(id));
-    }
-    // Slugs are ASCII; "我是說…" stays chat.
-    if let Some(rest) = t.strip_prefix("我是") {
-        let slug = rest.trim();
-        if !slug.is_empty() && slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return Some(Command::Bind(slug.to_ascii_lowercase()));
-        }
-    }
-    None
-}
-
-/// Reply to a group message, or `None` to stay silent. `user_id` is the
-/// sender's LINE account, which LINE does not always include.
-pub async fn respond(
+/// The reply to `action`, said by LINE account `user_id` (which LINE does
+/// not always include).
+pub async fn run(
     state: &AppState,
     user_id: Option<&str>,
-    text: &str,
+    action: Action,
     now: Timestamp,
-) -> Result<Option<Message>> {
+) -> Result<Message> {
     let pool = &state.db;
-    let Some(cmd) = parse(text) else {
-        // Chat from an unbound account gets the binding hint once (bound
-        // accounts never match in take_bind_prompt). A DB error here stays
-        // silent: ordinary chat must never draw an error reply.
-        let hint = async {
-            match user_id {
-                Some(uid) if identity::take_bind_prompt(pool, uid).await? => {
-                    bind_hint(state).await.map(|t| Some(Message::text(t)))
-                }
-                _ => Ok(None),
-            }
-        };
-        return Ok(hint.await.unwrap_or_else(|err: anyhow::Error| {
-            tracing::warn!(error = %err, "bind hint check failed");
-            None
-        }));
-    };
-    // Looked up only by the commands that need to know who is speaking.
-    let person = || async {
-        match user_id {
-            Some(uid) => identity::person_for(pool, uid).await,
-            None => Ok(None),
-        }
+    let person = match user_id {
+        Some(uid) => identity::person_for(pool, uid).await?,
+        None => None,
     };
 
-    let reply = match cmd {
-        Command::Help => HELP.to_owned(),
-        Command::Bind(slug) => {
-            let Some(uid) = user_id else {
-                return Ok(Some(Message::text(NO_USER_ID)));
-            };
-            match identity::bind(pool, uid, &slug).await? {
+    let reply = match action {
+        Action::Today => return today(state, now).await,
+        Action::Help => HELP.to_owned(),
+        Action::Clarify { question } => question,
+        Action::ListMemos => memo_list(&memos::open(pool).await?, usize::MAX),
+        Action::ListReminders => reminder_list(state, now).await?,
+        Action::ListMemories => memory_list(state).await,
+        Action::Quota => quota_text(state, now).await?,
+        Action::Answer { question } => answer(state, &question).await,
+        Action::WhoAmI => match (&person, user_id) {
+            (Some(p), _) => format!("這個帳號是 {}", p.display_name),
+            (None, Some(_)) => bind_hint(state).await?,
+            (None, None) => NO_USER_ID.to_owned(),
+        },
+        Action::Bind { slug } => match user_id {
+            None => NO_USER_ID.to_owned(),
+            Some(uid) => match identity::bind(pool, uid, &slug).await? {
                 BindOutcome::Bound(p) => format!("已綁定：這個帳號是 {}", p.display_name),
                 BindOutcome::AlreadyBound(p) => format!(
                     "這個帳號已綁定為 {}，無法自行改綁（需由管理者設定 ACCOUNT_MAP_OVERRIDE）",
@@ -133,36 +77,46 @@ pub async fn respond(
                     "找不到「{slug}」，可綁定：{}",
                     identity::slugs(pool).await?.join("、")
                 ),
-            }
-        }
-        Command::WhoAmI => match (&person().await?, user_id) {
-            (Some(p), _) => format!("這個帳號是 {}", p.display_name),
+            },
+        },
+        Action::AddMemo { .. }
+        | Action::CompleteMemo { .. }
+        | Action::Brushed
+        | Action::Reminder { .. }
+        | Action::CancelReminder { .. }
+        | Action::Remember { .. }
+        | Action::Forget { .. } => match (&person, user_id) {
+            (Some(p), _) => person_action(state, action, p, now).await?,
             (None, Some(_)) => bind_hint(state).await?,
             (None, None) => NO_USER_ID.to_owned(),
         },
-        Command::Today => return today(state, now).await.map(Some),
-        Command::ListMemos => memo_list(&memos::open(pool).await?, usize::MAX),
-        Command::Quota => quota_text(state, now).await?,
-        Command::ListReminders => reminder_list(state, now).await?,
-        Command::AddMemo(_)
-        | Command::CompleteMemo(_)
-        | Command::Brushed
-        | Command::CancelReminder(_) => {
-            let Some(p) = person().await? else {
-                return Ok(Some(Message::text(match user_id {
-                    Some(_) => bind_hint(state).await?,
-                    None => NO_USER_ID.to_owned(),
-                })));
-            };
-            person_command(state, cmd, &p, now).await?
+    };
+    Ok(Message::text(reply))
+}
+
+/// Plain chat (not addressed to the bot) from an unbound account gets the
+/// binding hint once; bound accounts never match in take_bind_prompt. A DB
+/// error stays silent: ordinary chat must never draw an error reply.
+pub async fn bind_prompt_once(state: &AppState, user_id: Option<&str>) -> Option<Message> {
+    let hint = async {
+        match user_id {
+            Some(uid) if identity::take_bind_prompt(&state.db, uid).await? => {
+                bind_hint(state).await.map(Some)
+            }
+            _ => Ok(None),
         }
     };
-    Ok(Some(Message::text(reply)))
+    hint.await
+        .unwrap_or_else(|err: anyhow::Error| {
+            tracing::warn!(error = %err, "bind hint check failed");
+            None
+        })
+        .map(Message::text)
 }
 
 /// A tap on a 「今天」 完成 button: `data` is `a=done&i=<chore instance id>`.
-/// Anything else is not ours and gets no reply. Like 刷了, it records who
-/// did it, so the account must be bound.
+/// Anything else is not ours and gets no reply. Like brushed, it records
+/// who did it, so the account must be bound.
 pub async fn postback(
     state: &AppState,
     user_id: Option<&str>,
@@ -195,7 +149,7 @@ pub async fn postback(
             done_line(&s, &state.tz)
         }
         chores::CompleteOutcome::NotToday(s) => format!(
-            "這是 {}/{} 的{}，只能完成今天的項目（輸入「今天」看最新的）",
+            "這是 {}/{} 的{}，只能完成今天的項目（hearth 今天 看最新的）",
             s.date.month(),
             s.date.day(),
             s.name
@@ -204,60 +158,141 @@ pub async fn postback(
     }))
 }
 
-pub(crate) const NO_USER_ID: &str =
-    "LINE 沒有提供你的帳號資訊，無法辨識是誰。請更新 LINE App 後再試。";
-
 pub(crate) async fn bind_hint(state: &AppState) -> Result<String> {
     let examples: Vec<String> = identity::slugs(&state.db)
         .await?
         .iter()
-        .map(|s| format!("「我是 {s}」"))
+        .map(|s| format!("「hearth 我是 {s}」"))
         .collect();
     Ok(format!("請先綁定身分：輸入{}", examples.join("或")))
 }
 
-async fn person_command(
+/// Actions attributed to (or only allowed for) a bound person.
+async fn person_action(
     state: &AppState,
-    cmd: Command,
+    action: Action,
     p: &Person,
     now: Timestamp,
 ) -> Result<String> {
     let pool = &state.db;
-    Ok(match cmd {
-        Command::AddMemo(text) => match memos::add(pool, &text, p.id).await? {
+    let tz = &state.tz;
+    Ok(match action {
+        Action::AddMemo { text } => match memos::add(pool, &text, p.id).await? {
             Some(m) => format!("已記下 #{}：{}", m.id, m.text),
-            None => "內容是空的，格式：記 <內容>".to_owned(),
+            None => "內容是空的，想記什麼呢？".to_owned(),
         },
-        Command::CompleteMemo(id) => match memos::complete(pool, id).await? {
+        Action::CompleteMemo { id } => match memos::complete(pool, id).await? {
             memos::CompleteOutcome::Completed(m) => format!("已完成 #{}：{}", m.id, m.text),
             memos::CompleteOutcome::AlreadyDone(m) => format!("#{} 已經完成過了：{}", m.id, m.text),
             memos::CompleteOutcome::NotFound => format!("找不到備忘 #{id}"),
         },
-        Command::Brushed => {
-            let date = local_date(now, &state.tz);
+        Action::Brushed => {
+            let date = local_date(now, tz);
             match chores::complete_by_key(pool, date, "brush", p.id, now).await? {
                 chores::CompleteOutcome::Completed(s) => {
                     format!("{} 完成，記錄為 {}", s.name, p.display_name)
                 }
-                chores::CompleteOutcome::AlreadyDone(s) => done_line(&s, &state.tz),
+                chores::CompleteOutcome::AlreadyDone(s) => done_line(&s, tz),
                 // complete_by_key looks up today's instance, so NotToday can't occur.
                 chores::CompleteOutcome::NotToday(_) | chores::CompleteOutcome::NotFound => {
                     "今天沒有刷牙這項".to_owned()
                 }
             }
         }
-        Command::CancelReminder(id) => match reminders::cancel(pool, id).await? {
+        Action::Reminder { at, text } => {
+            let fire_at = at.to_zoned_datetime(tz.clone())?.timestamp();
+            let when = local_datetime_label(fire_at, now, tz);
+            if fire_at <= now {
+                format!("{when} 已經過了，要改成什麼時候？")
+            } else {
+                let r = reminders::schedule(pool, fire_at, &text).await?;
+                format!(
+                    "已設定提醒 #{}：{when} {}\n（取消：hearth 取消提醒 {}）",
+                    r.id, r.text, r.id
+                )
+            }
+        }
+        Action::CancelReminder { id } => match reminders::cancel(pool, id).await? {
             CancelOutcome::Cancelled(r) => format!(
                 "已取消提醒 #{}：{} {}",
                 r.id,
-                local_datetime_label(r.fire_at, now, &state.tz),
+                local_datetime_label(r.fire_at, now, tz),
                 r.text
             ),
             CancelOutcome::NotPending => format!("提醒 #{id} 已經送出或失效，無法取消"),
             CancelOutcome::NotFound => format!("找不到提醒 #{id}"),
         },
-        _ => unreachable!("only person-scoped commands are routed here"),
+        Action::Remember { text } => match &state.memory {
+            None => MEMORY_OFF.to_owned(),
+            Some(m) => match m.add(&text, &p.slug).await {
+                Ok(()) => format!("已記住：{text}"),
+                Err(err) => memory_down(err, "add"),
+            },
+        },
+        Action::Forget { target } => forget(state, &target).await,
+        _ => unreachable!("only person-scoped actions are routed here"),
     })
+}
+
+/// Matches are listed as stored, not rewritten by the model: nothing
+/// remembered is sent back to OpenAI, and nothing can be made up.
+async fn answer(state: &AppState, question: &str) -> String {
+    let Some(m) = &state.memory else {
+        return MEMORY_OFF.to_owned();
+    };
+    match m.search(question, MEMORY_TOP_K).await {
+        Ok(found) if found.is_empty() => "我不記得這件事".to_owned(),
+        Ok(found) => {
+            let mut out = String::from("我記得：");
+            for f in found {
+                out.push_str(&format!("\n・{}", f.memory));
+            }
+            out
+        }
+        Err(err) => memory_down(err, "search"),
+    }
+}
+
+/// Deletes only by an id the user typed (from 記憶清單). A description is
+/// never acted on directly: it only lists candidates with their ids, since a
+/// semantic match can be the wrong memory.
+async fn forget(state: &AppState, target: &str) -> String {
+    let Some(m) = &state.memory else {
+        return MEMORY_OFF.to_owned();
+    };
+    // Full ids when the short ones are what collided.
+    let with_ids = |head: &str, list: &[memory::Memory], full: bool| {
+        let mut out = head.to_owned();
+        for x in list {
+            let id = if full { &x.id } else { x.short_id() };
+            out.push_str(&format!("\n[{id}] {}", x.memory));
+        }
+        out
+    };
+    let Some(prefix) = memory::as_id_prefix(target) else {
+        return match m.search(target, MEMORY_TOP_K).await {
+            Ok(found) if found.is_empty() => "我不記得這件事".to_owned(),
+            Ok(found) => with_ids("要忘記哪一件？請說「hearth 忘記 <代號>」：", &found, false),
+            Err(err) => memory_down(err, "search"),
+        };
+    };
+    match m.forget(&prefix).await {
+        Ok(ForgetOutcome::Forgotten(x)) => format!("已忘記：{}", x.memory),
+        Ok(ForgetOutcome::NotFound) => format!("找不到代號 {prefix}（hearth 記憶清單 可查）"),
+        Ok(ForgetOutcome::Ambiguous(list)) => with_ids(
+            &format!("代號 {prefix} 對到不只一件，請用完整一點的代號："),
+            &list,
+            true,
+        ),
+        Err(err) => memory_down(err, "forget"),
+    }
+}
+
+/// Mem0 failures degrade to a message, like AI failures, rather than the
+/// generic error reply.
+fn memory_down(err: anyhow::Error, op: &str) -> String {
+    tracing::error!(error = format!("{err:#}"), op, "memory call failed");
+    MEMORY_DOWN.to_owned()
 }
 
 /// Memos shown in the 「今天」 bubble; 清單 lists them all.
@@ -360,11 +395,32 @@ fn memo_list(open: &[memos::Memo], limit: usize) -> String {
     }
     if open.len() > limit {
         out.push_str(&format!(
-            "\n…還有 {} 則，輸入「清單」查看",
+            "\n…還有 {} 則（hearth 備忘清單）",
             open.len() - limit
         ));
     }
     out
+}
+
+/// Remembered facts with the id prefix forget takes.
+async fn memory_list(state: &AppState) -> String {
+    let Some(m) = &state.memory else {
+        return MEMORY_OFF.to_owned();
+    };
+    match m.list().await {
+        Ok(l) if l.memories.is_empty() => "目前沒有記住任何事".to_owned(),
+        Ok(l) => {
+            let mut out = String::from("記住的事（刪除：hearth 忘記 <代號>）：");
+            for x in &l.memories {
+                out.push_str(&format!("\n[{}] {}", x.short_id(), x.memory));
+            }
+            if l.total > l.memories.len() {
+                out.push_str(&format!("\n…還有 {} 件未列出", l.total - l.memories.len()));
+            }
+            out
+        }
+        Err(err) => memory_down(err, "list"),
+    }
 }
 
 async fn quota_text(state: &AppState, now: Timestamp) -> Result<String> {
@@ -449,30 +505,6 @@ mod tests {
     use crate::line::client::LineClient;
     use sqlx::PgPool;
 
-    #[test]
-    fn parses_commands_and_ignores_chat() {
-        assert_eq!(parse(" 今天 "), Some(Command::Today));
-        assert_eq!(parse("今日"), Some(Command::Today));
-        assert_eq!(parse("記 買飼料"), Some(Command::AddMemo("買飼料".into())));
-        assert_eq!(
-            parse("記　買飼料"),
-            Some(Command::AddMemo("買飼料".into())),
-            "full-width space"
-        );
-        assert_eq!(parse("記得帶維妮去看醫生"), None, "chat, not a memo");
-        assert_eq!(parse("完成 12"), Some(Command::CompleteMemo(12)));
-        assert_eq!(parse("完成#12"), Some(Command::CompleteMemo(12)));
-        assert_eq!(parse("完成了嗎"), None);
-        assert_eq!(parse("我是 Vicky"), Some(Command::Bind("vicky".into())));
-        assert_eq!(parse("我是說今天很冷"), None);
-        assert_eq!(parse("我是誰"), Some(Command::WhoAmI));
-        assert_eq!(parse("刷了"), Some(Command::Brushed));
-        assert_eq!(parse("遛了"), None, "walks are not tracked");
-        assert_eq!(parse("提醒清單"), Some(Command::ListReminders));
-        assert_eq!(parse("取消提醒 #5"), Some(Command::CancelReminder(5)));
-        assert_eq!(parse("取消提醒吧"), None);
-    }
-
     fn state(db: PgPool) -> AppState {
         AppState {
             channel_secret: "s".into(),
@@ -481,6 +513,7 @@ mod tests {
             // Closed port: LINE lookups fail fast and the reply degrades.
             line: LineClient::with_base_url("t".into(), "http://127.0.0.1:1".into()),
             ai: None,
+            memory: None,
             tz: TimeZone::get("Asia/Taipei").unwrap(),
             tasks: Default::default(),
         }
@@ -499,8 +532,16 @@ mod tests {
         }
     }
 
-    async fn say(s: &AppState, uid: Option<&str>, text: &str) -> Option<String> {
-        respond(s, uid, text, now()).await.unwrap().map(text_of)
+    async fn act(s: &AppState, uid: Option<&str>, action: Action) -> String {
+        text_of(run(s, uid, action, now()).await.unwrap())
+    }
+
+    fn bind(slug: &str) -> Action {
+        Action::Bind { slug: slug.into() }
+    }
+
+    fn memo(text: &str) -> Action {
+        Action::AddMemo { text: text.into() }
     }
 
     async fn tap(s: &AppState, uid: Option<&str>, data: &str, at: Timestamp) -> Option<String> {
@@ -511,88 +552,83 @@ mod tests {
     async fn binding_flow(pool: PgPool) {
         let s = state(pool);
         assert!(
-            say(&s, Some("U1"), "我是誰")
+            act(&s, Some("U1"), Action::WhoAmI)
                 .await
-                .unwrap()
-                .contains("請先綁定")
+                .contains("「hearth 我是 jonathan」")
         );
         assert_eq!(
-            say(&s, Some("U1"), "我是 Vicky").await.unwrap(),
+            act(&s, Some("U1"), bind("vicky")).await,
             "已綁定：這個帳號是 Vicky"
         );
         assert_eq!(
-            say(&s, Some("U1"), "我是誰").await.unwrap(),
+            act(&s, Some("U1"), Action::WhoAmI).await,
             "這個帳號是 Vicky"
         );
         assert!(
-            say(&s, Some("U1"), "我是 jonathan")
+            act(&s, Some("U1"), bind("jonathan"))
                 .await
-                .unwrap()
                 .contains("無法自行改綁")
         );
         assert!(
-            say(&s, Some("U2"), "我是 bob")
+            act(&s, Some("U2"), bind("bob"))
                 .await
-                .unwrap()
                 .contains("可綁定：jonathan、vicky")
         );
+        assert_eq!(act(&s, None, bind("bob")).await, NO_USER_ID);
     }
 
     #[sqlx::test]
-    async fn unbound_accounts_get_read_only_access_and_one_hint(pool: PgPool) {
+    async fn unbound_accounts_can_read_but_not_record(pool: PgPool) {
         let s = state(pool);
+        assert_eq!(act(&s, Some("U9"), Action::Help).await, HELP);
         assert!(
-            say(&s, Some("U9"), "說明")
+            act(&s, Some("U9"), Action::ListMemos)
                 .await
-                .unwrap()
-                .starts_with("指令")
-        );
-        assert!(
-            say(&s, Some("U9"), "清單")
-                .await
-                .unwrap()
                 .contains("沒有待辦")
         );
-        // Person-scoped commands always explain why they're refused...
-        assert!(
-            say(&s, Some("U9"), "記 買飼料")
-                .await
-                .unwrap()
-                .contains("請先綁定")
-        );
-        assert!(
-            say(&s, Some("U9"), "記 買飼料")
-                .await
-                .unwrap()
-                .contains("請先綁定")
-        );
-        // ...plain chat gets the hint only once.
-        assert!(
-            say(&s, Some("U8"), "晚餐吃什麼")
-                .await
-                .unwrap()
-                .contains("請先綁定")
-        );
-        assert_eq!(say(&s, Some("U8"), "好啊").await, None);
-        // No userId from LINE: can't attribute, can't bind.
-        assert!(
-            say(&s, None, "刷了")
-                .await
-                .unwrap()
-                .contains("沒有提供你的帳號")
-        );
-        assert_eq!(say(&s, None, "隨便聊").await, None);
+        assert!(act(&s, None, Action::Today).await.starts_with("今天 12/12"));
+        for action in [
+            memo("買飼料"),
+            Action::Brushed,
+            Action::CompleteMemo { id: 1 },
+            Action::CancelReminder { id: 1 },
+            Action::Remember { text: "x".into() },
+            Action::Forget {
+                target: "ab12cd34".into(),
+            },
+            Action::Reminder {
+                at: jiff::civil::date(2026, 12, 20).at(9, 0, 0, 0),
+                text: "x".into(),
+            },
+        ] {
+            assert!(
+                act(&s, Some("U9"), action).await.contains("請先綁定"),
+                "person-scoped actions need a bound account"
+            );
+        }
+        assert_eq!(act(&s, None, Action::Brushed).await, NO_USER_ID);
     }
 
     #[sqlx::test]
-    async fn reminder_list_and_cancel(pool: PgPool) {
+    async fn plain_chat_gets_the_bind_hint_once(pool: PgPool) {
+        let s = state(pool.clone());
+        let first = bind_prompt_once(&s, Some("U8")).await.map(text_of);
+        assert!(first.unwrap().contains("請先綁定"));
+        assert_eq!(bind_prompt_once(&s, Some("U8")).await, None);
+        assert_eq!(bind_prompt_once(&s, None).await, None);
+        identity::bind(&pool, "Uj", "jonathan").await.unwrap();
+        assert_eq!(bind_prompt_once(&s, Some("Uj")).await, None, "bound");
+    }
+
+    #[sqlx::test]
+    async fn reminders_schedule_list_and_cancel(pool: PgPool) {
         let s = state(pool);
-        let list = say(&s, None, "提醒清單").await.unwrap();
+        let list = act(&s, None, Action::ListReminders).await;
         assert!(
             list.contains("12/18（五）18:00 記得帶維妮去看醫生"),
             "{list}"
         );
-        let id: i64 = list
+        let vet: i64 = list
             .split('#')
             .nth(1)
             .unwrap()
@@ -602,29 +638,48 @@ mod tests {
             .parse()
             .unwrap();
 
-        assert!(
-            say(&s, Some("U9"), &format!("取消提醒 {id}"))
-                .await
-                .unwrap()
-                .contains("請先綁定")
-        );
-        say(&s, Some("Uj"), "我是 jonathan").await;
+        act(&s, Some("Uj"), bind("jonathan")).await;
         assert_eq!(
-            say(&s, Some("Uj"), &format!("取消提醒 {id}"))
-                .await
-                .unwrap(),
-            format!("已取消提醒 #{id}：12/18（五）18:00 記得帶維妮去看醫生")
+            act(&s, Some("Uj"), Action::CancelReminder { id: vet }).await,
+            format!("已取消提醒 #{vet}：12/18（五）18:00 記得帶維妮去看醫生")
         );
-        assert_eq!(say(&s, None, "提醒清單").await.unwrap(), "沒有待送出的提醒");
+        assert_eq!(
+            act(&s, None, Action::ListReminders).await,
+            "沒有待送出的提醒"
+        );
+
+        let set = act(
+            &s,
+            Some("Uj"),
+            Action::Reminder {
+                at: jiff::civil::date(2026, 12, 13).at(9, 0, 0, 0),
+                text: "繳電費".into(),
+            },
+        )
+        .await;
+        assert!(
+            set.starts_with("已設定提醒 #") && set.contains("：12/13（日）09:00 繳電費"),
+            "{set}"
+        );
+        let past = act(
+            &s,
+            Some("Uj"),
+            Action::Reminder {
+                at: jiff::civil::date(2026, 12, 12).at(9, 0, 0, 0),
+                text: "x".into(),
+            },
+        )
+        .await;
+        assert_eq!(past, "12/12（六）09:00 已經過了，要改成什麼時候？");
     }
 
     #[sqlx::test]
     async fn memo_and_brush_flow(pool: PgPool) {
         let s = state(pool);
-        say(&s, Some("Uj"), "我是 jonathan").await;
-        say(&s, Some("Uv"), "我是 vicky").await;
+        act(&s, Some("Uj"), bind("jonathan")).await;
+        act(&s, Some("Uv"), bind("vicky")).await;
 
-        let added = say(&s, Some("Uj"), "記 買飼料").await.unwrap();
+        let added = act(&s, Some("Uj"), memo("買飼料")).await;
         assert!(added.starts_with("已記下 #"), "{added}");
         let id: i64 = added["已記下 #".len()..]
             .split('：')
@@ -633,7 +688,7 @@ mod tests {
             .parse()
             .unwrap();
 
-        let today = say(&s, Some("Uv"), "今天").await.unwrap();
+        let today = act(&s, Some("Uv"), Action::Today).await;
         assert!(today.starts_with("今天 12/12（六）"), "{today}");
         assert!(today.contains("維妮刷牙 21:30（Vicky）：未完成"), "{today}");
         assert!(
@@ -643,31 +698,28 @@ mod tests {
 
         // Jonathan brushes on Vicky's day; recorded as him.
         assert_eq!(
-            say(&s, Some("Uj"), "刷了").await.unwrap(),
+            act(&s, Some("Uj"), Action::Brushed).await,
             "維妮刷牙 完成，記錄為 Jonathan"
         );
         assert_eq!(
-            say(&s, Some("Uv"), "刷了").await.unwrap(),
+            act(&s, Some("Uv"), Action::Brushed).await,
             "維妮刷牙 已由 Jonathan 在 20:00 完成",
             "second report shows the first completion"
         );
 
         assert!(
-            say(&s, Some("Uv"), &format!("完成 {id}"))
+            act(&s, Some("Uv"), Action::CompleteMemo { id })
                 .await
-                .unwrap()
                 .starts_with("已完成")
         );
         assert!(
-            say(&s, Some("Uv"), &format!("完成 {id}"))
+            act(&s, Some("Uv"), Action::CompleteMemo { id })
                 .await
-                .unwrap()
                 .contains("已經完成過")
         );
         assert!(
-            say(&s, Some("Uv"), "完成 99999")
+            act(&s, Some("Uv"), Action::CompleteMemo { id: 99999 })
                 .await
-                .unwrap()
                 .contains("找不到")
         );
     }
@@ -681,8 +733,8 @@ mod tests {
             .await
             .unwrap();
         let on_18th: Timestamp = "2026-12-18T12:00:00Z".parse().unwrap();
-        let Some(Message::Flex { alt_text, contents }) =
-            respond(&s, None, "今天", on_18th).await.unwrap()
+        let Message::Flex { alt_text, contents } =
+            run(&s, None, Action::Today, on_18th).await.unwrap()
         else {
             panic!("expected Flex");
         };
@@ -707,12 +759,12 @@ mod tests {
     #[sqlx::test]
     async fn bubble_lists_ten_memos_and_counts_the_rest(pool: PgPool) {
         let s = state(pool);
-        say(&s, Some("Uj"), "我是 jonathan").await;
+        act(&s, Some("Uj"), bind("jonathan")).await;
         for i in 0..12 {
-            say(&s, Some("Uj"), &format!("記 項目{i}")).await;
+            act(&s, Some("Uj"), memo(&format!("項目{i}"))).await;
         }
-        let Some(Message::Flex { alt_text, contents }) =
-            respond(&s, None, "今天", now()).await.unwrap()
+        let Message::Flex { alt_text, contents } =
+            run(&s, None, Action::Today, now()).await.unwrap()
         else {
             panic!("expected Flex");
         };
@@ -727,7 +779,7 @@ mod tests {
             .to_owned();
         assert!(memo_text.contains("項目9") && !memo_text.contains("項目10"));
         assert!(
-            memo_text.ends_with("…還有 2 則，輸入「清單」查看"),
+            memo_text.ends_with("…還有 2 則（hearth 備忘清單）"),
             "{memo_text}"
         );
     }
@@ -756,8 +808,8 @@ mod tests {
         assert_eq!(tap(&s, Some("Uv"), "a=nope&i=1", now()).await, None);
         assert_eq!(tap(&s, Some("Uv"), "a=done&i=x", now()).await, None);
 
-        say(&s, Some("Uv"), "我是 vicky").await;
-        say(&s, Some("Uj"), "我是 jonathan").await;
+        act(&s, Some("Uv"), bind("vicky")).await;
+        act(&s, Some("Uj"), bind("jonathan")).await;
         assert_eq!(
             tap(&s, Some("Uv"), &data, now()).await.unwrap(),
             "維妮刷牙 已由 Vicky 在 20:00 完成"
@@ -769,9 +821,8 @@ mod tests {
             "維妮刷牙 已由 Vicky 在 20:00 完成"
         );
         assert!(
-            say(&s, None, "今天")
+            act(&s, None, Action::Today)
                 .await
-                .unwrap()
                 .contains("✅ Vicky 20:00")
         );
 
@@ -792,29 +843,112 @@ mod tests {
         );
     }
 
+    #[sqlx::test]
+    async fn memory_actions(pool: PgPool) {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let mem0 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v3/memories/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "count": 51,
+                "results": [{"id": "ab12cd34-0000", "memory": "維妮對雞肉過敏"}]
+            })))
+            .mount(&mem0)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v3/memories/search/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{"id": "ab12cd34-0000", "memory": "維妮對雞肉過敏", "score": 0.9}]
+            })))
+            .mount(&mem0)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v3/memories/add/"))
+            .and(body_partial_json(
+                serde_json::json!({"metadata": {"by": "vicky"}, "infer": false}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"event_id": "e"})),
+            )
+            .expect(1)
+            .mount(&mem0)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/memories/ab12cd34-0000/"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mem0)
+            .await;
+        let mut s = state(pool);
+        assert_eq!(act(&s, None, Action::ListMemories).await, MEMORY_OFF);
+        s.memory = Some(memory::MemoryClient::new("m".into(), Some(mem0.uri())));
+
+        assert_eq!(
+            act(&s, Some("U9"), Action::ListMemories).await,
+            "記住的事（刪除：hearth 忘記 <代號>）：\n[ab12cd34] 維妮對雞肉過敏\n…還有 50 件未列出",
+            "read-only: open to unbound accounts"
+        );
+        assert_eq!(
+            act(
+                &s,
+                Some("U9"),
+                Action::Answer {
+                    question: "維妮對什麼過敏？".into()
+                }
+            )
+            .await,
+            "我記得：\n・維妮對雞肉過敏"
+        );
+
+        act(&s, Some("Uv"), bind("vicky")).await;
+        assert_eq!(
+            act(
+                &s,
+                Some("Uv"),
+                Action::Remember {
+                    text: "維妮對雞肉過敏".into()
+                }
+            )
+            .await,
+            "已記住：維妮對雞肉過敏"
+        );
+        let forget = |target: &str| Action::Forget {
+            target: target.into(),
+        };
+        // A description only lists candidates; nothing is deleted.
+        assert_eq!(
+            act(&s, Some("Uv"), forget("過敏那件")).await,
+            "要忘記哪一件？請說「hearth 忘記 <代號>」：\n[ab12cd34] 維妮對雞肉過敏"
+        );
+        assert_eq!(
+            act(&s, Some("Uv"), forget("ffffffff")).await,
+            "找不到代號 ffffffff（hearth 記憶清單 可查）"
+        );
+        assert_eq!(
+            act(&s, Some("Uv"), forget("[AB12CD34]")).await,
+            "已忘記：維妮對雞肉過敏"
+        );
+    }
+
     #[tokio::test]
-    async fn chat_stays_silent_when_db_is_down() {
+    async fn db_errors_surface_to_the_caller() {
         let down = sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(std::time::Duration::from_millis(300))
             .connect_lazy("postgres://postgres@127.0.0.1:1/none")
             .unwrap();
         let s = state(down);
-        assert_eq!(
-            respond(&s, Some("U1"), "晚餐吃什麼", now()).await.unwrap(),
-            None
-        );
-        // Commands still surface the failure (the caller replies with an apology).
-        assert!(respond(&s, Some("U1"), "清單", now()).await.is_err());
-        assert_eq!(
-            respond(&s, None, "說明", now()).await.unwrap(),
-            Some(Message::text(HELP))
-        );
+        // Plain chat stays silent; actions fail (the caller apologizes).
+        assert_eq!(bind_prompt_once(&s, Some("U1")).await, None);
+        assert!(run(&s, Some("U1"), Action::ListMemos, now()).await.is_err());
     }
 
     #[sqlx::test]
     async fn quota_degrades_when_line_is_unreachable(pool: PgPool) {
         let s = state(pool);
-        let text = say(&s, None, "額度").await.unwrap();
-        assert_eq!(text, "本月推播：0 / 200 則（LINE 統計：查詢失敗）");
+        assert_eq!(
+            act(&s, None, Action::Quota).await,
+            "本月推播：0 / 200 則（LINE 統計：查詢失敗）"
+        );
     }
 }

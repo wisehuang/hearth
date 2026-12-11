@@ -4,6 +4,7 @@ pub mod db;
 pub mod domain;
 pub mod handlers;
 pub mod line;
+pub mod memory;
 pub mod scheduler;
 
 use std::sync::Arc;
@@ -24,6 +25,8 @@ pub struct AppState {
     pub line: line::client::LineClient,
     /// `None` when OPENAI_API_KEY is unset: natural-language input is off.
     pub ai: Option<ai::AiClient>,
+    /// `None` when MEM0_API_KEY is unset: remembering/recall is off.
+    pub memory: Option<memory::MemoryClient>,
     /// Business time zone (TZ_NAME) for "today" and displayed times.
     pub tz: jiff::tz::TimeZone,
     /// Background work spawned after a webhook was already answered 200.

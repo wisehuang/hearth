@@ -30,6 +30,7 @@ fn state(db: PgPool, allowed_group_id: Option<&str>, line_base_url: &str) -> Arc
         db,
         line: LineClient::with_base_url("tok".into(), line_base_url.into()),
         ai: None,
+        memory: None,
         tz: jiff::tz::TimeZone::get("Asia/Taipei").unwrap(),
         tasks: Default::default(),
     })
@@ -155,14 +156,17 @@ async fn pairing_mode_replies_with_group_id_on_join() {
     // `expect(1)` is verified when `line` drops.
 }
 
+/// What an unbound account is told (to bind via the AI).
+const BIND_HINT: &str = "請先綁定身分：輸入「hearth 我是 jonathan」或「hearth 我是 vicky」";
+
 #[sqlx::test]
-async fn group_command_gets_a_reply(pool: PgPool) {
+async fn plain_chat_from_unbound_account_gets_one_hint(pool: PgPool) {
     let line = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v2/bot/message/reply"))
         .and(body_json(json!({
             "replyToken": "rt",
-            "messages": [{"type": "text", "text": hearth::handlers::commands::HELP}]
+            "messages": [{"type": "text", "text": BIND_HINT}]
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"sentMessages": []})))
         .expect(1)
@@ -170,10 +174,11 @@ async fn group_command_gets_a_reply(pool: PgPool) {
         .await;
 
     let state = state(pool, Some("C1"), &line.uri());
+    // Not addressed to the bot: no AI involved, just the one-time hint.
     let event = json!({
-        "type": "message", "webhookEventId": "e-help", "replyToken": "rt",
+        "type": "message", "webhookEventId": "e-chat", "replyToken": "rt",
         "source": {"type": "group", "groupId": "C1", "userId": "U1"},
-        "message": {"type": "text", "id": "1", "text": "說明"}
+        "message": {"type": "text", "id": "1", "text": "今天"}
     });
     // Delivered twice (LINE redelivery): answered once.
     for _ in 0..2 {
@@ -226,7 +231,7 @@ async fn postback_tap_gets_a_reply(pool: PgPool) {
         .and(path("/v2/bot/message/reply"))
         .and(body_json(json!({
             "replyToken": "rt",
-            "messages": [{"type": "text", "text": "請先綁定身分：輸入「我是 jonathan」或「我是 vicky」"}]
+            "messages": [{"type": "text", "text": BIND_HINT}]
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"sentMessages": []})))
         .expect(1)

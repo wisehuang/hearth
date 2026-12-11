@@ -34,8 +34,13 @@ async fn main() -> Result<()> {
         pairing_mode = config.allowed_group_id.is_none(),
         ai_enabled = config.openai_api_key.is_some(),
         ai_model = %config.openai_model,
+        memory_enabled = config.mem0_api_key.is_some(),
         "starting hearth"
     );
+    if config.openai_api_key.is_none() {
+        // Every request is understood by the AI; only 完成 buttons still work.
+        tracing::warn!("OPENAI_API_KEY is not set: the bot cannot act on any message");
+    }
 
     let db = hearth::db::connect(&config.database_url).await?;
     hearth::domain::identity::apply_overrides(&db, &config.account_overrides).await?;
@@ -52,6 +57,9 @@ async fn main() -> Result<()> {
         ai: config
             .openai_api_key
             .map(|key| hearth::ai::AiClient::new(key, config.openai_model.clone())),
+        memory: config
+            .mem0_api_key
+            .map(|key| hearth::memory::MemoryClient::new(key, config.mem0_base_url)),
         tz: config.tz,
         tasks: TaskTracker::new(),
     });
