@@ -16,17 +16,35 @@ pub struct LineClient {
     access_token: String,
 }
 
-/// Message objects we send. More variants (textV2 mentions, flex) are added
-/// by the steps that need them.
+/// Message objects we send. Flex is added by the step that needs it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Message {
-    Text { text: String },
+    Text {
+        text: String,
+    },
+    /// Text with `{key}` placeholders substituted by mentions (group chats
+    /// only). Literal braces must be doubled; see [`Message::mention_prefixed`].
+    TextV2 {
+        text: String,
+        substitution: serde_json::Value,
+    },
 }
 
 impl Message {
     pub fn text(text: impl Into<String>) -> Self {
         Message::Text { text: text.into() }
+    }
+
+    /// `@someone <text>`, where the mention notifies `user_id`.
+    pub fn mention_prefixed(user_id: &str, text: &str) -> Self {
+        let escaped = text.replace('{', "{{").replace('}', "}}");
+        Message::TextV2 {
+            text: format!("{{who}} {escaped}"),
+            substitution: json!({
+                "who": {"type": "mention", "mentionee": {"type": "user", "userId": user_id}}
+            }),
+        }
     }
 }
 
@@ -128,6 +146,25 @@ impl LineClient {
         Ok(res.json::<Usage>().await?.total_usage)
     }
 
+    /// Users in the group, excluding the bot: what one push to it costs.
+    pub async fn group_member_count(&self, group_id: &str) -> Result<i64, LineError> {
+        #[derive(Deserialize)]
+        struct Count {
+            count: i64,
+        }
+        let res = self
+            .send(
+                self.http
+                    .get(format!(
+                        "{}/v2/bot/group/{group_id}/members/count",
+                        self.base_url
+                    ))
+                    .bearer_auth(&self.access_token),
+            )
+            .await?;
+        Ok(res.json::<Count>().await?.count)
+    }
+
     fn post(&self, path: &str) -> reqwest::RequestBuilder {
         self.http
             .post(format!("{}{path}", self.base_url))
@@ -222,6 +259,19 @@ mod tests {
             .unwrap_err();
         assert!(!err.is_retryable(), "4xx is not");
         assert!(err.to_string().contains("Invalid reply token"));
+    }
+
+    #[test]
+    fn mention_message_escapes_braces() {
+        let m = Message::mention_prefixed("U1", "提醒 {x}");
+        assert_eq!(
+            serde_json::to_value(m).unwrap(),
+            json!({
+                "type": "textV2",
+                "text": "{who} 提醒 {{x}}",
+                "substitution": {"who": {"type": "mention", "mentionee": {"type": "user", "userId": "U1"}}}
+            })
+        );
     }
 
     #[tokio::test]

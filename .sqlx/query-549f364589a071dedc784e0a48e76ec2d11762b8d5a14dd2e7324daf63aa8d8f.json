@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO push_log (sent_at, kind, recipients) VALUES ('2026-12-10 00:00:00+00', 'summary', 180)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "549f364589a071dedc784e0a48e76ec2d11762b8d5a14dd2e7324daf63aa8d8f"
+}

@@ -1,0 +1,65 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE scheduled_pushes\n           SET claimed_at = $1, retry_key = COALESCE(retry_key, gen_random_uuid())\n           WHERE id IN (\n               SELECT id FROM scheduled_pushes\n               WHERE sent_at IS NULL AND deferred_at IS NULL AND failed_at IS NULL\n                 AND fire_at <= $1 AND (claimed_at IS NULL OR claimed_at < $2)\n               ORDER BY fire_at\n               LIMIT 10\n               FOR UPDATE SKIP LOCKED)\n           RETURNING id, kind, payload, retry_key AS \"retry_key!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "scheduled_pushes",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "scheduled_pushes",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "payload",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "scheduled_pushes",
+            "name": "payload"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "retry_key!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "scheduled_pushes",
+            "name": "retry_key"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "87bc0f731b6a9c3b4f3391b45964b948a72092fec7e3514ffd96bf674f6d7c7e"
+}

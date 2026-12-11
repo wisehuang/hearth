@@ -10,8 +10,9 @@ use jiff::civil::Weekday;
 use jiff::tz::TimeZone;
 
 use crate::AppState;
+use crate::domain::chores::{self, local_date};
 use crate::domain::identity::{self, BindOutcome, Person};
-use crate::domain::{chores, memos, quota};
+use crate::domain::{memos, quota};
 
 #[derive(Debug, PartialEq)]
 pub enum Command {
@@ -243,10 +244,6 @@ fn done_line(s: &chores::ChoreStatus, tz: &TimeZone) -> String {
         Some(d) => format!("{} 已由 {} 在 {} 完成", s.name, d.by, hhmm(d.at, tz)),
         None => format!("{} 尚未完成", s.name),
     }
-}
-
-pub fn local_date(now: Timestamp, tz: &TimeZone) -> jiff::civil::Date {
-    now.to_zoned_datetime(tz.clone()).date()
 }
 
 fn hhmm(t: Timestamp, tz: &TimeZone) -> String {

@@ -3,6 +3,7 @@ pub mod db;
 pub mod domain;
 pub mod handlers;
 pub mod line;
+pub mod scheduler;
 
 use std::sync::Arc;
 

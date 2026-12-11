@@ -1,0 +1,523 @@
+//! In-process scheduler (PLAN §4 排程): a 60-second tick that creates today's
+//! chores, queues overdue-chore reminders, and delivers due pushes.
+//!
+//! Every push goes through `scheduled_pushes`. Delivery claims a row with a
+//! short lease and reuses one LINE retry key per row, so a crash after
+//! sending, a duplicate tick, or two overlapping deploys can't double-send.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use jiff::{SignedDuration, Timestamp};
+use jiff_sqlx::ToSqlx;
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+use crate::AppState;
+use crate::domain::chores::{self, local_date};
+use crate::domain::quota::{self, Gate};
+use crate::line::client::Message;
+
+const TICK: Duration = Duration::from_secs(60);
+/// A claimed row whose sender died is retried after this.
+const LEASE: SignedDuration = SignedDuration::from_mins(5);
+/// PLAN §4: remind when a chore is still open this long after its due time.
+const REMIND_AFTER: SignedDuration = SignedDuration::from_mins(15);
+/// LINE retry keys are valid for 24h; anything older is not sent (and a
+/// reminder that late is noise anyway).
+const MAX_AGE: SignedDuration = SignedDuration::from_hours(23);
+
+/// What a queued push says. `{"text": "..."}` is the minimal form (used by
+/// the one-off reminder migration); a mention notifies that LINE account.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct Payload {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention_user_id: Option<String>,
+    /// Shown instead of a mention when the person has no bound account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention_name: Option<String>,
+}
+
+impl Payload {
+    fn message(&self) -> Message {
+        match (&self.mention_user_id, &self.mention_name) {
+            (Some(uid), _) => Message::mention_prefixed(uid, &self.text),
+            (None, Some(name)) => Message::text(format!("{name} {}", self.text)),
+            (None, None) => Message::text(&self.text),
+        }
+    }
+}
+
+/// Runs until `shutdown`; a tick in progress is finished first.
+pub async fn run(state: Arc<AppState>, shutdown: CancellationToken) {
+    let mut interval = tokio::time::interval(TICK);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            _ = interval.tick() => {}
+        }
+        if let Err(err) = tick(&state, Timestamp::now()).await {
+            tracing::error!(error = format!("{err:#}"), "scheduler tick failed");
+        }
+    }
+}
+
+pub async fn tick(state: &AppState, now: Timestamp) -> Result<()> {
+    let today = local_date(now, &state.tz);
+    chores::ensure_day(&state.db, today).await?;
+    enqueue_chore_reminders(state, today, now).await?;
+    deliver_due(state, now).await?;
+    // Redeliveries arrive within minutes; a week of ids is plenty.
+    sqlx::query!(
+        "DELETE FROM processed_events WHERE received_at < $1",
+        (now - SignedDuration::from_hours(24 * 7)).to_sqlx()
+    )
+    .execute(&state.db)
+    .await?;
+    Ok(())
+}
+
+/// Queues one reminder per open chore 15 minutes past due, today only.
+/// `reminded_at` marks the chore as queued, so it is reminded at most once.
+async fn enqueue_chore_reminders(
+    state: &AppState,
+    today: jiff::civil::Date,
+    now: Timestamp,
+) -> Result<()> {
+    let open = sqlx::query!(
+        r#"SELECT ci.id, c.name, c.due_local_time,
+                  p.display_name AS "assignee?", p.primary_line_user_id AS "mention?"
+           FROM chore_instances ci
+           JOIN chores c ON c.id = ci.chore_id
+           LEFT JOIN persons p ON p.id = ci.assignee_person_id
+           WHERE ci.date = $1 AND c.remind_if_undone
+             AND ci.done_at IS NULL AND ci.reminded_at IS NULL"#,
+        today.to_sqlx()
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    for row in open {
+        let due_time = row.due_local_time.to_jiff();
+        let due = today
+            .to_datetime(due_time)
+            .to_zoned_datetime(state.tz.clone())?
+            .timestamp();
+        if now < due + REMIND_AFTER {
+            continue;
+        }
+        let payload = Payload {
+            text: format!(
+                "提醒：{}（{}）還沒完成",
+                row.name,
+                due_time.strftime("%H:%M")
+            ),
+            mention_user_id: row.mention,
+            mention_name: row.assignee,
+        };
+        let mut tx = state.db.begin().await?;
+        let claimed = sqlx::query!(
+            "UPDATE chore_instances SET reminded_at = $2
+             WHERE id = $1 AND reminded_at IS NULL AND done_at IS NULL",
+            row.id,
+            now.to_sqlx()
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if claimed == 1 {
+            sqlx::query!(
+                "INSERT INTO scheduled_pushes (kind, fire_at, payload) VALUES ('chore_reminder', $1, $2)",
+                now.to_sqlx(),
+                serde_json::to_value(&payload)?
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+async fn deliver_due(state: &AppState, now: Timestamp) -> Result<()> {
+    // Pairing mode: nowhere to push yet; rows wait (or expire).
+    let Some(group_id) = &state.allowed_group_id else {
+        return Ok(());
+    };
+    let pool = &state.db;
+
+    sqlx::query!(
+        "UPDATE scheduled_pushes SET failed_at = $1, last_error = 'expired: too late to send'
+         WHERE sent_at IS NULL AND deferred_at IS NULL AND failed_at IS NULL AND fire_at < $2
+           AND (claimed_at IS NULL OR claimed_at < $3)",
+        now.to_sqlx(),
+        (now - MAX_AGE).to_sqlx(),
+        (now - LEASE).to_sqlx()
+    )
+    .execute(pool)
+    .await?;
+
+    let claimed = sqlx::query!(
+        r#"UPDATE scheduled_pushes
+           SET claimed_at = $1, retry_key = COALESCE(retry_key, gen_random_uuid())
+           WHERE id IN (
+               SELECT id FROM scheduled_pushes
+               WHERE sent_at IS NULL AND deferred_at IS NULL AND failed_at IS NULL
+                 AND fire_at <= $1 AND (claimed_at IS NULL OR claimed_at < $2)
+               ORDER BY fire_at
+               LIMIT 10
+               FOR UPDATE SKIP LOCKED)
+           RETURNING id, kind, payload, retry_key AS "retry_key!""#,
+        now.to_sqlx(),
+        (now - LEASE).to_sqlx()
+    )
+    .fetch_all(pool)
+    .await?;
+    if claimed.is_empty() {
+        return Ok(());
+    }
+
+    // What one push costs: LINE bills per group member.
+    let recipients = state
+        .line
+        .group_member_count(group_id)
+        .await
+        .context("group member count")?;
+
+    for row in claimed {
+        let payload: Payload = match serde_json::from_value(row.payload) {
+            Ok(p) => p,
+            Err(err) => {
+                mark(
+                    pool,
+                    row.id,
+                    Mark::Failed,
+                    &format!("bad payload: {err}"),
+                    now,
+                )
+                .await?;
+                continue;
+            }
+        };
+        let used = quota::used_this_month(pool, &state.tz, now).await?;
+        let reminders = quota::reminders_this_month(pool, &state.tz, now).await?;
+        if let Gate::Defer(reason) = quota::gate(&row.kind, recipients, used, reminders) {
+            tracing::warn!(id = row.id, kind = %row.kind, used, reason, "push deferred");
+            mark(pool, row.id, Mark::Deferred, reason, now).await?;
+            continue;
+        }
+
+        match state
+            .line
+            .push(group_id, &[payload.message()], row.retry_key)
+            .await
+        {
+            Ok(()) => {
+                if record_sent(pool, row.id, &row.kind, recipients, now).await? {
+                    tracing::info!(id = row.id, kind = %row.kind, recipients, "push sent");
+                }
+            }
+            // Keep the claim: after the lease the same retry key is reused.
+            Err(err) if err.is_retryable() => {
+                tracing::warn!(id = row.id, error = %err, "push failed; will retry");
+                mark(pool, row.id, Mark::Retry, &err.to_string(), now).await?;
+            }
+            Err(err) => {
+                tracing::error!(id = row.id, error = %err, "push failed permanently");
+                mark(pool, row.id, Mark::Failed, &err.to_string(), now).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Marks a row sent and logs its cost, unless another worker already did:
+/// after a lease takeover both workers see success (the second as a 409),
+/// and only the one that flips `sent_at` may count the push.
+async fn record_sent(
+    pool: &sqlx::PgPool,
+    id: i64,
+    kind: &str,
+    recipients: i64,
+    now: Timestamp,
+) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+    let first = sqlx::query!(
+        "UPDATE scheduled_pushes SET sent_at = $2, last_error = NULL WHERE id = $1 AND sent_at IS NULL",
+        id,
+        now.to_sqlx()
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if first {
+        sqlx::query!(
+            "INSERT INTO push_log (sent_at, kind, recipients) VALUES ($1, $2, $3)",
+            now.to_sqlx(),
+            kind,
+            recipients as i32
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(first)
+}
+
+enum Mark {
+    Retry,
+    Deferred,
+    Failed,
+}
+
+async fn mark(pool: &sqlx::PgPool, id: i64, mark: Mark, error: &str, now: Timestamp) -> Result<()> {
+    let (deferred, failed) = match mark {
+        Mark::Retry => (None, None),
+        Mark::Deferred => (Some(now.to_sqlx()), None),
+        Mark::Failed => (None, Some(now.to_sqlx())),
+    };
+    sqlx::query!(
+        "UPDATE scheduled_pushes
+         SET last_error = $2,
+             deferred_at = COALESCE($3, deferred_at),
+             failed_at = COALESCE($4, failed_at)
+         WHERE id = $1 AND sent_at IS NULL",
+        id,
+        error,
+        deferred as Option<jiff_sqlx::Timestamp>,
+        failed as Option<jiff_sqlx::Timestamp>
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::identity;
+    use crate::line::client::LineClient;
+    use serde_json::json;
+    use sqlx::PgPool;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    fn ts(s: &str) -> Timestamp {
+        s.parse().unwrap()
+    }
+
+    /// LINE mock: group of 4 members, push answering `push_status`.
+    async fn line(push_status: u16) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/bot/group/C1/members/count"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"count": 4})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/bot/message/push"))
+            .respond_with(ResponseTemplate::new(push_status).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn state(db: PgPool, server: &MockServer, group: Option<&str>) -> AppState {
+        AppState {
+            channel_secret: "s".into(),
+            allowed_group_id: group.map(Into::into),
+            db,
+            line: LineClient::with_base_url("t".into(), server.uri()),
+            tz: jiff::tz::TimeZone::get("Asia/Taipei").unwrap(),
+            tasks: Default::default(),
+        }
+    }
+
+    async fn pushes(server: &MockServer) -> Vec<Request> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.url.path() == "/v2/bot/message/push")
+            .collect()
+    }
+
+    fn body(r: &Request) -> serde_json::Value {
+        serde_json::from_slice(&r.body).unwrap()
+    }
+
+    // The vet reminder from the migration: 2026-12-18 18:00 Taipei = 10:00Z.
+
+    #[sqlx::test]
+    async fn vet_reminder_is_sent_once_at_its_time(pool: PgPool) {
+        let server = line(200).await;
+        let s = state(pool.clone(), &server, Some("C1"));
+
+        tick(&s, ts("2026-12-18T09:59:00Z")).await.unwrap();
+        assert!(pushes(&server).await.is_empty(), "not before fire time");
+
+        tick(&s, ts("2026-12-18T10:00:30Z")).await.unwrap();
+        tick(&s, ts("2026-12-18T10:01:30Z")).await.unwrap();
+        let sent = pushes(&server).await;
+        assert_eq!(sent.len(), 1, "sent exactly once");
+        assert_eq!(
+            body(&sent[0]),
+            json!({"to": "C1", "messages": [{"type": "text", "text": "記得帶維妮去看醫生"}]})
+        );
+        assert!(sent[0].headers.get("x-line-retry-key").is_some());
+
+        let logged = sqlx::query!("SELECT kind, recipients FROM push_log")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(logged.len(), 1);
+        assert_eq!(
+            (logged[0].kind.as_str(), logged[0].recipients),
+            ("reminder", 4)
+        );
+    }
+
+    #[sqlx::test]
+    async fn transient_failure_retries_with_the_same_key_after_the_lease(pool: PgPool) {
+        let server = line(500).await;
+        let s = state(pool, &server, Some("C1"));
+        tick(&s, ts("2026-12-18T10:00:00Z")).await.unwrap();
+        tick(&s, ts("2026-12-18T10:02:00Z")).await.unwrap(); // lease still held
+        assert_eq!(pushes(&server).await.len(), 1);
+
+        tick(&s, ts("2026-12-18T10:06:00Z")).await.unwrap(); // lease expired
+        let sent = pushes(&server).await;
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            sent[0].headers.get("x-line-retry-key"),
+            sent[1].headers.get("x-line-retry-key"),
+            "LINE dedupes by this key, so a retry can't double-send"
+        );
+    }
+
+    #[sqlx::test]
+    async fn concurrent_success_is_logged_once(pool: PgPool) {
+        // Two workers both got success for the same row (200 and 409).
+        let id = sqlx::query_scalar!("SELECT id FROM scheduled_pushes")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let now = ts("2026-12-18T10:00:00Z");
+        assert!(record_sent(&pool, id, "reminder", 4, now).await.unwrap());
+        assert!(!record_sent(&pool, id, "reminder", 4, now).await.unwrap());
+        let logged = sqlx::query_scalar!(r#"SELECT COUNT(*) AS "n!" FROM push_log"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(logged, 1);
+    }
+
+    #[sqlx::test]
+    async fn permanent_failure_is_not_retried(pool: PgPool) {
+        let server = line(400).await;
+        let s = state(pool.clone(), &server, Some("C1"));
+        tick(&s, ts("2026-12-18T10:00:00Z")).await.unwrap();
+        tick(&s, ts("2026-12-18T10:30:00Z")).await.unwrap();
+        assert_eq!(pushes(&server).await.len(), 1);
+        let failed =
+            sqlx::query_scalar!("SELECT failed_at IS NOT NULL AS \"f!\" FROM scheduled_pushes")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(failed);
+    }
+
+    #[sqlx::test]
+    async fn stale_reminders_expire_instead_of_sending(pool: PgPool) {
+        let server = line(200).await;
+        let s = state(pool, &server, Some("C1"));
+        tick(&s, ts("2026-12-19T12:00:00Z")).await.unwrap(); // 26h late
+        assert!(pushes(&server).await.is_empty());
+    }
+
+    #[sqlx::test]
+    async fn pairing_mode_holds_pushes(pool: PgPool) {
+        let server = line(200).await;
+        let s = state(pool, &server, None);
+        tick(&s, ts("2026-12-18T10:00:00Z")).await.unwrap();
+        assert!(pushes(&server).await.is_empty());
+    }
+
+    #[sqlx::test]
+    async fn quota_guard_defers_reminders(pool: PgPool) {
+        sqlx::query!("INSERT INTO push_log (sent_at, kind, recipients) VALUES ('2026-12-10 00:00:00+00', 'summary', 180)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let server = line(200).await;
+        let s = state(pool.clone(), &server, Some("C1"));
+        tick(&s, ts("2026-12-18T10:00:00Z")).await.unwrap();
+        assert!(pushes(&server).await.is_empty());
+        let deferred =
+            sqlx::query_scalar!("SELECT deferred_at IS NOT NULL AS \"d!\" FROM scheduled_pushes")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(deferred, "kept for the daily summary");
+    }
+
+    // 2026-12-12 is Vicky's brushing day; due 21:30 Taipei = 13:30Z.
+
+    #[sqlx::test]
+    async fn overdue_brush_mentions_the_assignee_once(pool: PgPool) {
+        identity::bind(&pool, "Uv", "vicky").await.unwrap();
+        let server = line(200).await;
+        let s = state(pool, &server, Some("C1"));
+
+        tick(&s, ts("2026-12-12T13:44:00Z")).await.unwrap();
+        assert!(pushes(&server).await.is_empty(), "not before due + 15 min");
+
+        tick(&s, ts("2026-12-12T13:45:00Z")).await.unwrap();
+        tick(&s, ts("2026-12-12T13:50:00Z")).await.unwrap();
+        let sent = pushes(&server).await;
+        assert_eq!(sent.len(), 1, "reminded once");
+        assert_eq!(
+            body(&sent[0])["messages"][0],
+            json!({
+                "type": "textV2",
+                "text": "{who} 提醒：維妮刷牙（21:30）還沒完成",
+                "substitution": {"who": {"type": "mention", "mentionee": {"type": "user", "userId": "Uv"}}}
+            })
+        );
+    }
+
+    #[sqlx::test]
+    async fn done_chore_is_not_reminded_and_unbound_assignee_is_named(pool: PgPool) {
+        let server = line(200).await;
+        let s = state(pool.clone(), &server, Some("C1"));
+        // Dec 13 is Jonathan's day; nobody is bound, so his name is used.
+        tick(&s, ts("2026-12-13T13:45:00Z")).await.unwrap();
+        let sent = pushes(&server).await;
+        assert_eq!(
+            body(&sent[0])["messages"][0],
+            json!({"type": "text", "text": "Jonathan 提醒：維妮刷牙（21:30）還沒完成"})
+        );
+
+        // Dec 14: done before the deadline, no reminder.
+        let j = identity::bind(&pool, "Uj", "jonathan").await.unwrap();
+        let identity::BindOutcome::Bound(j) = j else {
+            panic!()
+        };
+        chores::complete_by_key(
+            &pool,
+            jiff::civil::date(2026, 12, 14),
+            "brush",
+            j.id,
+            ts("2026-12-14T13:00:00Z"),
+        )
+        .await
+        .unwrap();
+        tick(&s, ts("2026-12-14T14:00:00Z")).await.unwrap();
+        assert_eq!(pushes(&server).await.len(), 1);
+    }
+}

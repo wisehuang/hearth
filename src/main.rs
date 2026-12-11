@@ -6,6 +6,7 @@ use hearth::AppState;
 use hearth::config::Config;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing_subscriber::EnvFilter;
 
@@ -49,12 +50,20 @@ async fn main() -> Result<()> {
         tz: config.tz,
         tasks: TaskTracker::new(),
     });
+    // Tracked like webhook work, so shutdown lets a tick in progress finish.
+    let stop_scheduler = CancellationToken::new();
+    state.tasks.spawn(hearth::scheduler::run(
+        state.clone(),
+        stop_scheduler.clone(),
+    ));
+
     axum::serve(listener, hearth::app(state.clone()))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 
     // Events already acknowledged with 200 won't be redelivered: finish them.
     // Bounded so a stuck task can't hang the deploy.
+    stop_scheduler.cancel();
     state.tasks.close();
     if tokio::time::timeout(Duration::from_secs(10), state.tasks.wait())
         .await

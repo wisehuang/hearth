@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE scheduled_pushes\n         SET last_error = $2,\n             deferred_at = COALESCE($3, deferred_at),\n             failed_at = COALESCE($4, failed_at)\n         WHERE id = $1 AND sent_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "eced22445c7f3647b5ca792c16885e0c7953734364527f23753f784a427797c7"
+}

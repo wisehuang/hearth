@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE chore_instances SET reminded_at = $2\n             WHERE id = $1 AND reminded_at IS NULL AND done_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fffb5c4b2b4fc9b785b0f66357c0b2a72f7ed5ac54d6dfd11037172538791102"
+}

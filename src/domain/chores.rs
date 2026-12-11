@@ -10,6 +10,11 @@ use jiff::civil::{Date, Time};
 use jiff_sqlx::ToSqlx;
 use sqlx::PgPool;
 
+/// The business-local calendar date of `now` (what "today" means).
+pub fn local_date(now: Timestamp, tz: &jiff::tz::TimeZone) -> Date {
+    now.to_zoned_datetime(tz.clone()).date()
+}
+
 /// Who is on duty on `date` for an alternating chore: `start_person` on
 /// `start_date`, then the next person in `rota` (persons in rota_order) each
 /// day, wrapping around. Works for dates before the start too.
