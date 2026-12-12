@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM scheduled_pushes\n         WHERE id = $1 AND kind IN ('reminder', 'daily_reminder')\n           AND sent_at IS NULL AND failed_at IS NULL\n           AND (claimed_at IS NULL OR deferred_at IS NOT NULL)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cb953ab0ec692f3a9913bd22fb492d39d314189d65785fd30a526dbb61d4a967"
+}

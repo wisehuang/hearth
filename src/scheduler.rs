@@ -1,5 +1,5 @@
 //! In-process scheduler (PLAN §4 排程): a 60-second tick that creates today's
-//! chores, queues overdue-chore and daily reminders, and delivers due pushes.
+//! chores, queues overdue-chore and recurring reminders, and delivers due pushes.
 //!
 //! Every push goes through `scheduled_pushes`. Delivery claims a row with a
 //! short lease and reuses one LINE retry key per row, so a crash after
@@ -85,7 +85,7 @@ pub async fn tick(state: &AppState, now: Timestamp) -> Result<()> {
     let today = local_date(now, &state.tz);
     chores::ensure_day(&state.db, today).await?;
     enqueue_chore_reminders(state, today, now).await?;
-    reminders::enqueue_daily(&state.db, now, &state.tz).await?;
+    reminders::enqueue_recurring(&state.db, now, &state.tz).await?;
     deliver_due(state, now).await?;
     // Redeliveries arrive within minutes; a week of ids is plenty.
     sqlx::query!(
@@ -232,9 +232,14 @@ async fn deliver_due(state: &AppState, now: Timestamp) -> Result<()> {
                     tracing::info!(id = row.id, kind = %row.kind, recipients, "push sent");
                     // Context for the AI, and lets a reply quoting this push
                     // reach the bot. Already sent, so a failure here is only logged.
-                    if let Err(err) =
-                        conversation::record_bot(pool, now, &plain, ids.first().map(String::as_str))
-                            .await
+                    if let Err(err) = conversation::record_bot(
+                        pool,
+                        now,
+                        &plain,
+                        ids.first().map(String::as_str),
+                        None,
+                    )
+                    .await
                     {
                         tracing::warn!(error = %err, id = row.id, "recording pushed message failed");
                     }
@@ -501,7 +506,7 @@ mod tests {
         let server = line(200).await;
         let s = state(pool.clone(), &server, Some("C1"));
         // Set 12/12 09:00 Taipei for 08:00 daily: first push 12/13 08:00 = 00:00Z.
-        let r = reminders::schedule_daily(
+        let r = reminders::testing::schedule_daily(
             &pool,
             jiff::civil::time(8, 0, 0, 0),
             "吃藥",
@@ -562,7 +567,7 @@ mod tests {
         let s = state(pool.clone(), &server, Some("C1"));
         // Set 12/12 09:00 Taipei: Vicky today at 21:00, then Jonathan.
         let set = ts("2026-12-12T01:00:00Z");
-        reminders::schedule_daily(
+        reminders::testing::schedule_daily(
             &pool,
             jiff::civil::time(21, 0, 0, 0),
             "刷牙",
@@ -574,7 +579,7 @@ mod tests {
         .await
         .unwrap();
         // A one-off for Jonathan, who binds only after it was set.
-        reminders::schedule(&pool, ts("2026-12-13T13:00:00Z"), "倒垃圾", &ids[1..])
+        reminders::testing::schedule(&pool, ts("2026-12-13T13:00:00Z"), "倒垃圾", &ids[1..])
             .await
             .unwrap();
 

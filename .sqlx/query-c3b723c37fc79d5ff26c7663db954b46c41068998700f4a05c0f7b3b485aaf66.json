@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "DELETE FROM daily_reminders WHERE id = $1\n         RETURNING id, next_fire_at, text, rota_start_date IS NOT NULL AS \"rotate!\"",
+  "query": "DELETE FROM daily_reminders WHERE id = $1\n         RETURNING id, next_fire_at, text, weekdays, month_day,\n                   rota_start_date IS NOT NULL AS \"rotate!\"",
   "describe": {
     "columns": [
       {
@@ -38,6 +38,28 @@
       },
       {
         "ordinal": 3,
+        "name": "weekdays",
+        "type_info": "Int2Array",
+        "origin": {
+          "Table": {
+            "table": "daily_reminders",
+            "name": "weekdays"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "month_day",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "daily_reminders",
+            "name": "month_day"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
         "name": "rotate!",
         "type_info": "Bool",
         "origin": "Expression"
@@ -52,8 +74,10 @@
       false,
       false,
       false,
+      true,
+      true,
       null
     ]
   },
-  "hash": "58aef432f5dcc8a454806f00b358b959c6b1ecf6b81cbf742c669bed856d01c8"
+  "hash": "c3b723c37fc79d5ff26c7663db954b46c41068998700f4a05c0f7b3b485aaf66"
 }

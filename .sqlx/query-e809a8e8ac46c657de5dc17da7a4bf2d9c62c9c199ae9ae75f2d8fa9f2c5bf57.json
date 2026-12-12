@@ -1,0 +1,77 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT ci.chore_id AS \"chore_id!\", ci.date AS \"date!\", pa.display_name AS \"assignee?\",\n                  pd.display_name AS \"done_by?\", ci.done_at\n           FROM chore_instances ci\n           LEFT JOIN persons pa ON pa.id = ci.assignee_person_id\n           LEFT JOIN persons pd ON pd.id = ci.done_by_person_id\n           WHERE ci.date BETWEEN $1 AND $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "chore_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "chore_instances",
+            "name": "chore_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "date!",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "chore_instances",
+            "name": "date"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "assignee?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "persons",
+            "name": "display_name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "done_by?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "persons",
+            "name": "display_name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "done_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "chore_instances",
+            "name": "done_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Date",
+        "Date"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "e809a8e8ac46c657de5dc17da7a4bf2d9c62c9c199ae9ae75f2d8fa9f2c5bf57"
+}

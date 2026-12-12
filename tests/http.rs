@@ -262,6 +262,7 @@ async fn replying_to_a_bot_message_reaches_the_bot(pool: PgPool) {
         jiff::Timestamp::now(),
         "要幾點提醒？",
         Some("bot-1"),
+        None,
     )
     .await
     .unwrap();
@@ -310,5 +311,74 @@ async fn replying_to_a_bot_message_reaches_the_bot(pool: PgPool) {
         hearth::domain::conversation::is_bot_message(&pool, "bot-2")
             .await
             .unwrap()
+    );
+}
+
+#[sqlx::test]
+async fn an_answer_to_the_bots_question_needs_no_prefix(pool: PgPool) {
+    hearth::domain::identity::bind(&pool, "Uj", "jonathan")
+        .await
+        .unwrap();
+    let line = MockServer::start().await;
+    Mock::given(path("/v2/bot/message/reply"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"sentMessages": []})))
+        .expect(2)
+        .mount(&line)
+        .await;
+    let openai = MockServer::start().await;
+    let says = |reply: &str, awaiting: bool| {
+        let text = json!({"reply": reply, "awaiting_answer": awaiting}).to_string();
+        ResponseTemplate::new(200).set_body_json(json!({"status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": text}]}
+        ]}))
+    };
+    Mock::given(path("/v1/responses"))
+        .respond_with(says("幾點？", true))
+        .up_to_n_times(1)
+        .mount(&openai)
+        .await;
+    Mock::given(path("/v1/responses"))
+        .respond_with(says("好", false))
+        .mount(&openai)
+        .await;
+
+    let mut state = state(pool, Some("C1"), &line.uri());
+    Arc::get_mut(&mut state).unwrap().ai = Some(hearth::ai::AiClient::with_base_url(
+        "k".into(),
+        "m".into(),
+        openai.uri(),
+    ));
+    let event = |id: &str, user: &str, text: &str| {
+        json!({
+            "type": "message", "webhookEventId": id, "replyToken": "rt",
+            "source": {"type": "group", "groupId": "C1", "userId": user},
+            "message": {"type": "text", "id": id, "text": text}
+        })
+    };
+    // Only Jonathan was asked, and only his next message is the answer.
+    sqlx::query("INSERT INTO line_accounts (line_user_id, bind_prompted_at) VALUES ('Uv', now())")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let body = json!({"destination": "x", "events": [
+        event("a1", "Uj", "hearth 晚上提醒我倒垃圾"),
+        event("a2", "Uv", "我回來了"),
+        event("a3", "Uj", "七點"),
+        event("a4", "Uj", "晚餐吃什麼"),
+    ]})
+    .to_string();
+    hearth::app(state.clone())
+        .oneshot(callback(&body, Some(&sign(&body))))
+        .await
+        .unwrap();
+    state.tasks.close();
+    state.tasks.wait().await;
+
+    let asked = openai.received_requests().await.unwrap();
+    assert_eq!(asked.len(), 2, "other chat never reaches OpenAI");
+    let second: serde_json::Value = serde_json::from_slice(&asked[1].body).unwrap();
+    assert_eq!(
+        second["input"].as_array().unwrap().last().unwrap()["content"],
+        "Jonathan：七點"
     );
 }

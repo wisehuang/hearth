@@ -11,11 +11,13 @@ use jiff_sqlx::ToSqlx;
 use sqlx::PgPool;
 
 /// Turns this recent are context for the next request...
-const WINDOW: SignedDuration = SignedDuration::from_mins(30);
+const WINDOW: SignedDuration = SignedDuration::from_hours(2);
 /// ...at most this many of them.
-const MAX_TURNS: i64 = 10;
+const MAX_TURNS: i64 = 16;
 /// Each turn is cut to this many characters (a 「今天」 card can be 1500).
-const MAX_TURN_CHARS: usize = 400;
+const MAX_TURN_CHARS: usize = 800;
+/// How long after the bot's question an answer needs no 「hearth」.
+const ANSWER_WINDOW: SignedDuration = SignedDuration::from_mins(3);
 /// Older rows are deleted; quoting an older bot message is then just chat.
 pub const RETENTION: SignedDuration = SignedDuration::from_hours(24 * 7);
 
@@ -49,23 +51,43 @@ pub async fn record_user(pool: &PgPool, at: Timestamp, speaker: &str, text: &str
 }
 
 /// A message the bot sent; `line_message_id` (when LINE returned one) lets a
-/// later quote of it be recognized as talking to the bot.
+/// later quote of it be recognized as talking to the bot. `awaiting` is the
+/// LINE account whose answer the message asks for (see [`take_awaited`]).
 pub async fn record_bot(
     pool: &PgPool,
     at: Timestamp,
     text: &str,
     line_message_id: Option<&str>,
+    awaiting: Option<&str>,
 ) -> Result<()> {
     sqlx::query!(
-        "INSERT INTO conversation (at, role, text, line_message_id) VALUES ($1, 'assistant', $2, $3)
+        "INSERT INTO conversation (at, role, text, line_message_id, awaiting_user_id)
+         VALUES ($1, 'assistant', $2, $3, $4)
          ON CONFLICT (line_message_id) DO NOTHING",
         at.to_sqlx(),
         text,
-        line_message_id
+        line_message_id,
+        awaiting
     )
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Whether the bot just asked `line_user_id` a question, so that their
+/// message at `now` is probably the answer. Call it for each message of
+/// theirs: it clears the question, so only the very next message counts and
+/// later chat is never mistaken for an answer.
+pub async fn take_awaited(pool: &PgPool, line_user_id: &str, now: Timestamp) -> Result<bool> {
+    let asked = sqlx::query_scalar!(
+        "UPDATE conversation SET awaiting_user_id = NULL WHERE awaiting_user_id = $1 RETURNING at",
+        line_user_id
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(asked
+        .into_iter()
+        .any(|at| at.to_jiff() >= now - ANSWER_WINDOW))
 }
 
 /// Whether `line_message_id` is a message the bot sent (within retention).
@@ -146,6 +168,7 @@ mod tests {
             ts("2026-12-12T09:00:00Z"),
             "提醒：繳電費",
             Some("m-old"),
+            None,
         )
         .await
         .unwrap();
@@ -162,6 +185,7 @@ mod tests {
             ts("2026-12-12T11:50:05Z"),
             "要幾點提醒？",
             Some("m1"),
+            None,
         )
         .await
         .unwrap();
@@ -200,8 +224,8 @@ mod tests {
     #[sqlx::test]
     async fn bot_messages_are_recognized_until_pruned(pool: PgPool) {
         let at = ts("2026-12-01T00:00:00Z");
-        record_bot(&pool, at, "x", Some("m1")).await.unwrap();
-        record_bot(&pool, at, "x", Some("m1")).await.unwrap(); // idempotent
+        record_bot(&pool, at, "x", Some("m1"), None).await.unwrap();
+        record_bot(&pool, at, "x", Some("m1"), None).await.unwrap(); // idempotent
         assert!(is_bot_message(&pool, "m1").await.unwrap());
         assert!(!is_bot_message(&pool, "nope").await.unwrap());
 
@@ -214,21 +238,44 @@ mod tests {
     #[sqlx::test]
     async fn long_turns_and_many_turns_are_capped(pool: PgPool) {
         let now = ts("2026-12-12T12:00:00Z");
-        for i in 0..15 {
+        for i in 0..20 {
             record_user(
                 &pool,
                 now - SignedDuration::from_secs(60 - i),
                 "V",
-                &"字".repeat(500),
+                &"字".repeat(900),
             )
             .await
             .unwrap();
         }
         let turns = context(&pool, now, None).await.unwrap().turns;
-        assert_eq!(turns.len(), 10);
+        assert_eq!(turns.len(), 16);
         let Turn::User { text, .. } = &turns[0] else {
             panic!()
         };
-        assert_eq!(text.chars().count(), 400);
+        assert_eq!(text.chars().count(), 800);
+    }
+
+    #[sqlx::test]
+    async fn only_the_asked_persons_next_message_soon_after_is_an_answer(pool: PgPool) {
+        let asked = ts("2026-12-12T12:00:00Z");
+        let ask = || record_bot(&pool, asked, "幾點？", None, Some("Uj"));
+        let soon = asked + SignedDuration::from_mins(2);
+
+        ask().await.unwrap();
+        assert!(
+            !take_awaited(&pool, "Uv", soon).await.unwrap(),
+            "someone else"
+        );
+        assert!(take_awaited(&pool, "Uj", soon).await.unwrap());
+        assert!(!take_awaited(&pool, "Uj", soon).await.unwrap(), "only once");
+
+        ask().await.unwrap();
+        let late = asked + SignedDuration::from_mins(4);
+        assert!(!take_awaited(&pool, "Uj", late).await.unwrap(), "too late");
+        assert!(
+            !take_awaited(&pool, "Uj", soon).await.unwrap(),
+            "and cleared"
+        );
     }
 }

@@ -1,5 +1,5 @@
-//! Executes the [`Action`] the AI picked for a message addressed to the bot
-//! (PLAN §4, §8), answered with free replies, plus 「今天」 button taps.
+//! Executes the [`Action`]s the AI asks for (PLAN §4, §8), plus 「今天」
+//! button taps.
 //!
 //! Identity rules, checked per action: reading works for anyone; actions
 //! that record who did something (or change shared state) need a bound
@@ -11,65 +11,94 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 
+use super::snapshot::chore_line;
 use crate::AppState;
-use crate::ai::Action;
 use crate::domain::chores::{self, local_date};
 use crate::domain::identity::{self, BindOutcome, Person};
-use crate::domain::reminders::{self, CancelOutcome};
+use crate::domain::reminders::{self, CancelOutcome, Plan, Repeat, ReplaceOutcome};
 use crate::domain::{memos, quota};
 use crate::line::client::Message;
-use crate::memory::{self, ForgetOutcome};
+use crate::memory::ForgetOutcome;
+use crate::tools::{Action, NewReminder, ReminderChange};
 
-pub const HELP: &str = "跟我說話請用「hearth」開頭（或 @我），直接用說的，例如：
-hearth 今天：今天的輪值、提醒與備忘
-hearth 刷好了：今天的維妮刷牙完成
-hearth 記一下買飼料／hearth 備忘清單／hearth 完成 3
-hearth 明天 18:00 提醒我帶維妮看醫生／hearth 提醒清單／hearth 取消提醒 5
-hearth 每天 08:00 提醒吃藥：每天重複的提醒
-hearth 每天 20:00 提醒倒垃圾，輪流，今天我：每天輪流 @ 一個人
-hearth 記住維妮對雞肉過敏／hearth 維妮對什麼過敏？
-hearth 記憶清單／hearth 忘記 ab12cd34
-hearth 額度：本月推播用量
-hearth 我是 vicky：綁定帳號／hearth 我是誰";
+pub const HELP: &str = "用「hearth」開頭、@我，或回覆我的訊息，直接用說的就好。我問你問題時，3 分鐘內可以直接回答。例如：
+・hearth 今天
+・hearth 我刷好牙了，順便記一下買飼料
+・hearth 飼料買好了／剛剛那個按錯了
+・hearth 明天 18:00 提醒我帶維妮看醫生
+・hearth 每週三 20:00 提醒倒垃圾，我們輪流
+・hearth 看醫生改到 19:00／不用提醒看醫生了
+・hearth 這週六輪到誰？／維妮什麼時候看醫生？
+・hearth 記住維妮對雞肉過敏／維妮可以吃什麼？
+・hearth 記憶清單／本月推播用量
+第一次使用請先說「hearth 我是 vicky」綁定帳號。";
 
 pub(crate) const NO_USER_ID: &str =
     "LINE 沒有提供你的帳號資訊，無法辨識是誰。請更新 LINE App 後再試。";
 const MEMORY_OFF: &str = "記憶功能尚未設定（缺少 MEM0_API_KEY）";
 const MEMORY_DOWN: &str = "記憶功能暫時無法使用，請稍後再試";
-/// How many remembered facts an answer (or a forget-by-description) lists.
-const MEMORY_TOP_K: u32 = 3;
+/// How many remembered facts a search gives the model.
+const MEMORY_TOP_K: u32 = 8;
 
-/// The reply to `action`, said by LINE account `user_id` (which LINE does
-/// not always include).
+/// What came of an action.
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    /// Goes to the user exactly as is. Every change is reported this way, so
+    /// what they read about it never depends on the model.
+    Show(Message),
+    /// Facts for the model to answer from.
+    Data(String),
+    /// Nothing happened, and why; the model explains or tries again.
+    Refused(String),
+}
+
+fn show(text: impl Into<String>) -> Outcome {
+    Outcome::Show(Message::text(text))
+}
+
+fn refused(text: impl Into<String>) -> Outcome {
+    Outcome::Refused(text.into())
+}
+
+/// Carries out `action` for LINE account `user_id` (which LINE does not
+/// always include).
 pub async fn run(
     state: &AppState,
     user_id: Option<&str>,
     action: Action,
     now: Timestamp,
-) -> Result<Message> {
+) -> Result<Outcome> {
     let pool = &state.db;
     let person = match user_id {
         Some(uid) => identity::person_for(pool, uid).await?,
         None => None,
     };
 
-    let reply = match action {
-        Action::Today => return today(state, now).await,
-        Action::Help => HELP.to_owned(),
-        Action::Clarify { question } => question,
-        Action::ListMemos => memo_list(&memos::open(pool).await?, usize::MAX),
-        Action::ListReminders => reminder_list(state, now).await?,
+    Ok(match action {
+        Action::Today => Outcome::Show(today(state, now).await?),
+        Action::Help => show(HELP),
+        Action::ListMemos => show(memo_list(&memos::open(pool).await?, usize::MAX)),
+        Action::ListReminders => show(reminder_list(state, now).await?),
         Action::ListMemories => memory_list(state).await,
-        Action::Quota => quota_text(state, now).await?,
-        Action::Answer { question } => answer(state, &question).await,
+        Action::Quota => show(quota_text(state, now).await?),
+        Action::Chores { from, to } => {
+            let today = local_date(now, &state.tz);
+            let lines: Vec<String> = chores::between(pool, from, to)
+                .await?
+                .iter()
+                .map(|d| chore_line(d, today, &state.tz))
+                .collect();
+            Outcome::Data(lines.join("\n"))
+        }
+        Action::SearchMemory { query } => search_memory(state, &query).await,
         Action::WhoAmI => match (&person, user_id) {
-            (Some(p), _) => format!("這個帳號是 {}", p.display_name),
-            (None, Some(_)) => bind_hint(state).await?,
-            (None, None) => NO_USER_ID.to_owned(),
+            (Some(p), _) => show(format!("這個帳號是 {}", p.display_name)),
+            (None, Some(_)) => show(bind_hint(state).await?),
+            (None, None) => show(NO_USER_ID),
         },
         Action::Bind { slug } => match user_id {
-            None => NO_USER_ID.to_owned(),
-            Some(uid) => match identity::bind(pool, uid, &slug).await? {
+            None => show(NO_USER_ID),
+            Some(uid) => show(match identity::bind(pool, uid, &slug).await? {
                 BindOutcome::Bound(p) => format!("已綁定：這個帳號是 {}", p.display_name),
                 BindOutcome::AlreadyBound(p) => format!(
                     "這個帳號已綁定為 {}，無法自行改綁（需由管理者設定 ACCOUNT_MAP_OVERRIDE）",
@@ -79,21 +108,24 @@ pub async fn run(
                     "找不到「{slug}」，可綁定：{}",
                     identity::slugs(pool).await?.join("、")
                 ),
-            },
+            }),
         },
         Action::AddMemo { .. }
+        | Action::EditMemo { .. }
         | Action::CompleteMemo { .. }
-        | Action::Brushed
-        | Action::Reminder { .. }
+        | Action::ReopenMemo { .. }
+        | Action::Brushed { .. }
+        | Action::UndoBrushed
+        | Action::Reminder(_)
+        | Action::EditReminder { .. }
         | Action::CancelReminder { .. }
         | Action::Remember { .. }
         | Action::Forget { .. } => match (&person, user_id) {
             (Some(p), _) => person_action(state, action, p, now).await?,
-            (None, Some(_)) => bind_hint(state).await?,
-            (None, None) => NO_USER_ID.to_owned(),
+            (None, Some(_)) => show(bind_hint(state).await?),
+            (None, None) => show(NO_USER_ID),
         },
-    };
-    Ok(Message::text(reply))
+    })
 }
 
 /// Plain chat (not addressed to the bot) from an unbound account gets the
@@ -175,183 +207,265 @@ async fn person_action(
     action: Action,
     p: &Person,
     now: Timestamp,
-) -> Result<String> {
+) -> Result<Outcome> {
     let pool = &state.db;
     let tz = &state.tz;
+    let no_memo = |id: i64| refused(format!("找不到備忘 #{id}"));
     Ok(match action {
         Action::AddMemo { text } => match memos::add(pool, &text, p.id).await? {
-            Some(m) => format!("已記下 #{}：{}", m.id, m.text),
-            None => "內容是空的，想記什麼呢？".to_owned(),
+            Some(m) => show(format!("已記下 #{}：{}", m.id, m.text)),
+            None => refused("內容是空的"),
+        },
+        Action::EditMemo { id, text } => match memos::edit(pool, id, &text).await? {
+            Some(m) => show(format!("已修改 #{}：{}", m.id, m.text)),
+            None => no_memo(id),
         },
         Action::CompleteMemo { id } => match memos::complete(pool, id).await? {
-            memos::CompleteOutcome::Completed(m) => format!("已完成 #{}：{}", m.id, m.text),
-            memos::CompleteOutcome::AlreadyDone(m) => format!("#{} 已經完成過了：{}", m.id, m.text),
-            memos::CompleteOutcome::NotFound => format!("找不到備忘 #{id}"),
+            memos::CompleteOutcome::Completed(m) => show(format!("已完成 #{}：{}", m.id, m.text)),
+            memos::CompleteOutcome::AlreadyDone(m) => {
+                show(format!("#{} 已經完成過了：{}", m.id, m.text))
+            }
+            memos::CompleteOutcome::NotFound => no_memo(id),
         },
-        Action::Brushed => {
+        Action::ReopenMemo { id } => match memos::reopen(pool, id).await? {
+            Some(m) => show(format!("已改回待辦 #{}：{}", m.id, m.text)),
+            None => no_memo(id),
+        },
+        Action::Brushed { by } => {
+            let members = identity::persons(pool).await?;
+            let who = match &by {
+                None => p,
+                Some(slug) => match members.iter().find(|m| &m.slug == slug) {
+                    Some(m) => m,
+                    None => return Ok(unknown_person(slug, &members)),
+                },
+            };
             let date = local_date(now, tz);
-            match chores::complete_by_key(pool, date, "brush", p.id, now).await? {
+            match chores::complete_by_key(pool, date, "brush", who.id, now).await? {
                 chores::CompleteOutcome::Completed(s) => {
-                    format!("{} 完成，記錄為 {}", s.name, p.display_name)
+                    show(format!("{} 完成，記錄為 {}", s.name, who.display_name))
                 }
-                chores::CompleteOutcome::AlreadyDone(s) => done_line(&s, tz),
+                chores::CompleteOutcome::AlreadyDone(s) => show(done_line(&s, tz)),
                 // complete_by_key looks up today's instance, so NotToday can't occur.
                 chores::CompleteOutcome::NotToday(_) | chores::CompleteOutcome::NotFound => {
-                    "今天沒有刷牙這項".to_owned()
+                    refused("今天沒有刷牙這項")
                 }
             }
         }
-        Action::Reminder {
-            at,
-            text,
-            daily,
-            assignees,
-            rotate,
-        } => {
-            let members = identity::persons(pool).await?;
-            let mut persons = Vec::new();
-            for slug in &assignees {
-                match members.iter().find(|m| &m.slug == slug) {
-                    Some(m) => persons.push(m.id),
-                    None => {
-                        let known: Vec<&str> = members.iter().map(|m| m.slug.as_str()).collect();
-                        return Ok(format!(
-                            "找不到「{slug}」，可以提醒的人：{}",
-                            known.join("、")
-                        ));
-                    }
-                }
-            }
-            if rotate {
-                // Decision 2026-12-11: with no one named the speaker starts
-                // (today); everyone not named follows in rota order, so a
-                // rota always covers everyone.
-                if persons.is_empty() {
-                    persons.push(p.id);
-                }
-                for m in &members {
-                    if !persons.contains(&m.id) {
-                        persons.push(m.id);
-                    }
-                }
-            }
-            if daily {
-                let r =
-                    reminders::schedule_daily(pool, at.time(), &text, &persons, rotate, now, tz)
-                        .await?;
-                let at: String = r.people.iter().map(|n| format!(" @{n}")).collect();
-                let turns = if r.rotate {
-                    "，之後每天輪流"
-                } else {
-                    ""
-                };
-                format!(
-                    "已設定提醒 #{}：{} {}\n下一次 {}{at}{turns}\n每天都會推播一次，會用掉群組每月 {} 則免費訊息的一部分\n（取消：hearth 取消提醒 {}）",
-                    r.id,
-                    reminder_when(&r, now, tz),
-                    r.text,
-                    local_datetime_label(r.fire_at, now, tz),
-                    quota::MONTHLY_FREE_MESSAGES,
-                    r.id
-                )
+        Action::UndoBrushed => {
+            if chores::undo_by_key(pool, local_date(now, tz), "brush").await? {
+                show("已把今天的維妮刷牙改回未完成")
             } else {
-                let fire_at = at.to_zoned_datetime(tz.clone())?.timestamp();
-                let when = local_datetime_label(fire_at, now, tz);
-                if fire_at <= now {
-                    format!("{when} 已經過了，要改成什麼時候？")
-                } else {
-                    let r = reminders::schedule(pool, fire_at, &text, &persons).await?;
-                    format!(
-                        "已設定提醒 #{}：{when} {}{}\n（取消：hearth 取消提醒 {}）",
-                        r.id,
-                        r.text,
-                        mentions(&r),
-                        r.id
-                    )
-                }
+                refused("今天的維妮刷牙本來就還沒完成")
             }
         }
+        Action::Reminder(new) => add_reminder(state, new, p, now).await?,
+        Action::EditReminder { id, change } => edit_reminder(state, id, change, p, now).await?,
         Action::CancelReminder { id } => match reminders::cancel(pool, id).await? {
-            CancelOutcome::Cancelled(r) => format!(
+            CancelOutcome::Cancelled(r) => show(format!(
                 "已取消提醒 #{}：{} {}",
                 r.id,
                 reminder_when(&r, now, tz),
                 r.text
-            ),
-            CancelOutcome::NotPending => format!("提醒 #{id} 已經送出或失效，無法取消"),
-            CancelOutcome::NotFound => format!("找不到提醒 #{id}"),
+            )),
+            CancelOutcome::NotPending => refused(format!("提醒 #{id} 已經送出或失效，無法取消")),
+            CancelOutcome::NotFound => refused(format!("找不到提醒 #{id}")),
         },
         Action::Remember { text } => match &state.memory {
-            None => MEMORY_OFF.to_owned(),
+            None => show(MEMORY_OFF),
             Some(m) => match m.add(&text, &p.slug).await {
-                Ok(()) => format!("已記住：{text}"),
+                Ok(()) => show(format!("已記住：{text}")),
                 Err(err) => memory_down(err, "add"),
             },
         },
-        Action::Forget { target } => forget(state, &target).await,
+        Action::Forget { id } => forget(state, &id).await,
         _ => unreachable!("only person-scoped actions are routed here"),
     })
 }
 
-/// Matches are listed as stored, not rewritten by the model: nothing
-/// remembered is sent back to OpenAI, and nothing can be made up.
-async fn answer(state: &AppState, question: &str) -> String {
-    let Some(m) = &state.memory else {
-        return MEMORY_OFF.to_owned();
-    };
-    match m.search(question, MEMORY_TOP_K).await {
-        Ok(found) if found.is_empty() => "我不記得這件事".to_owned(),
-        Ok(found) => {
-            let mut out = String::from("我記得：");
-            for f in found {
-                out.push_str(&format!("\n・{}", f.memory));
-            }
-            out
+fn unknown_person(slug: &str, members: &[Person]) -> Outcome {
+    let known: Vec<&str> = members.iter().map(|m| m.slug.as_str()).collect();
+    refused(format!("找不到「{slug}」，家裡的人：{}", known.join("、")))
+}
+
+/// Person ids for `slugs`. With `rotate`, decision 2026-12-11: with no one
+/// named the speaker starts; everyone not named follows in rota order, so a
+/// rota always covers everyone.
+fn who(
+    slugs: &[String],
+    rotate: bool,
+    speaker: &Person,
+    members: &[Person],
+) -> Result<Vec<i64>, Outcome> {
+    let mut ids = Vec::new();
+    for slug in slugs {
+        match members.iter().find(|m| &m.slug == slug) {
+            Some(m) => ids.push(m.id),
+            None => return Err(unknown_person(slug, members)),
         }
-        Err(err) => memory_down(err, "search"),
+    }
+    if rotate {
+        if ids.is_empty() {
+            ids.push(speaker.id);
+        }
+        for m in members {
+            if !ids.contains(&m.id) {
+                ids.push(m.id);
+            }
+        }
+    }
+    Ok(ids)
+}
+
+async fn add_reminder(
+    state: &AppState,
+    new: NewReminder,
+    p: &Person,
+    now: Timestamp,
+) -> Result<Outcome> {
+    let members = identity::persons(&state.db).await?;
+    let persons = match who(&new.assignees, new.rotate, p, &members) {
+        Ok(ids) => ids,
+        Err(outcome) => return Ok(outcome),
+    };
+    let plan = Plan {
+        at: new.at,
+        text: new.text,
+        persons,
+        repeat: new.repeat,
+        rotate: new.rotate,
+    };
+    Ok(
+        match reminders::create(&state.db, &plan, now, &state.tz).await? {
+            Some(r) => show(reminder_receipt("已設定提醒", &r, now, &state.tz)),
+            None => past(&plan),
+        },
+    )
+}
+
+async fn edit_reminder(
+    state: &AppState,
+    id: i64,
+    change: ReminderChange,
+    p: &Person,
+    now: Timestamp,
+) -> Result<Outcome> {
+    let (pool, tz) = (&state.db, &state.tz);
+    let Some(stored) = reminders::find(pool, id, tz).await? else {
+        return Ok(refused(format!("找不到待送出的提醒 #{id}")));
+    };
+    let old = stored.plan;
+    let repeat = change.repeat.unwrap_or_else(|| old.repeat.clone());
+    // Becoming a one-off ends the turns; otherwise they go on unless changed.
+    let rotate = change.rotate.unwrap_or(old.rotate) && repeat != Repeat::Once;
+    if change.rotate == Some(true) && !rotate {
+        return Ok(refused("單次提醒不能輪流"));
+    }
+    if repeat == Repeat::Once && old.repeat != Repeat::Once && change.at.is_none() {
+        return Ok(refused("改成單次提醒需要日期和時間"));
+    }
+    let persons = match change.assignees {
+        // Unchanged, or everyone who took turns is now mentioned together.
+        None if rotate == old.rotate || !rotate => old.persons.clone(),
+        named => {
+            let members = identity::persons(pool).await?;
+            match who(&named.unwrap_or_default(), rotate, p, &members) {
+                Ok(ids) => ids,
+                Err(outcome) => return Ok(outcome),
+            }
+        }
+    };
+    let keep_rota = stored
+        .rota_start
+        .filter(|_| persons == old.persons && repeat == old.repeat);
+    let plan = Plan {
+        at: change.at.unwrap_or(old.at),
+        text: change.text.unwrap_or(old.text),
+        persons,
+        repeat,
+        rotate,
+    };
+    Ok(
+        match reminders::replace(pool, id, &plan, keep_rota, now, tz).await? {
+            ReplaceOutcome::Replaced(r) => show(reminder_receipt("已修改提醒", &r, now, tz)),
+            ReplaceOutcome::Past => past(&plan),
+            ReplaceOutcome::NotPending => refused(format!("提醒 #{id} 正在送出，無法修改")),
+        },
+    )
+}
+
+fn past(plan: &Plan) -> Outcome {
+    refused(format!(
+        "{} 已經過了，問使用者要改成什麼時候",
+        plan.at.strftime("%Y-%m-%d %H:%M")
+    ))
+}
+
+fn reminder_receipt(head: &str, r: &reminders::Reminder, now: Timestamp, tz: &TimeZone) -> String {
+    let what = format!("{head} #{}：{} {}", r.id, reminder_when(r, now, tz), r.text);
+    if r.repeat == Repeat::Once {
+        return format!("{what}{}", mentions(r));
+    }
+    let at: String = r.people.iter().map(|n| format!(" @{n}")).collect();
+    let turns = match (r.rotate, &r.repeat) {
+        (false, _) => "",
+        (true, Repeat::Daily) => "，之後每天輪流",
+        (true, _) => "，之後每次輪流",
+    };
+    format!(
+        "{what}\n下一次 {}{at}{turns}\n每次推播都會用掉群組每月 {} 則免費訊息的一部分",
+        local_datetime_label(r.fire_at, now, tz),
+        quota::MONTHLY_FREE_MESSAGES
+    )
+}
+
+/// The most relevant remembered facts. A semantic search always finds
+/// something, so the model is told to judge whether they answer anything.
+async fn search_memory(state: &AppState, query: &str) -> Outcome {
+    let Some(m) = &state.memory else {
+        return Outcome::Data(MEMORY_OFF.to_owned());
+    };
+    match m.search(query, MEMORY_TOP_K).await {
+        Ok(found) if found.is_empty() => Outcome::Data("沒有記住相關的事".to_owned()),
+        Ok(found) => {
+            let mut out = String::from("最接近的幾件（不一定相關，無關的不要用）：");
+            for x in found {
+                out.push_str(&format!("\n[{}] {}", x.short_id(), x.memory));
+            }
+            Outcome::Data(out)
+        }
+        Err(err) => Outcome::Data(match memory_down(err, "search") {
+            Outcome::Show(m) => m.plain_text().to_owned(),
+            Outcome::Data(s) | Outcome::Refused(s) => s,
+        }),
     }
 }
 
-/// Deletes only by an id the user typed (from 記憶清單). A description is
-/// never acted on directly: it only lists candidates with their ids, since a
-/// semantic match can be the wrong memory.
-async fn forget(state: &AppState, target: &str) -> String {
+/// Deletes by id prefix only (see `assistant` for the check that the user
+/// has seen the id): a semantic match can be the wrong memory.
+async fn forget(state: &AppState, prefix: &str) -> Outcome {
     let Some(m) = &state.memory else {
-        return MEMORY_OFF.to_owned();
+        return show(MEMORY_OFF);
     };
-    // Full ids when the short ones are what collided.
-    let with_ids = |head: &str, list: &[memory::Memory], full: bool| {
-        let mut out = head.to_owned();
-        for x in list {
-            let id = if full { &x.id } else { x.short_id() };
-            out.push_str(&format!("\n[{id}] {}", x.memory));
+    match m.forget(prefix).await {
+        Ok(ForgetOutcome::Forgotten(x)) => show(format!("已忘記：{}", x.memory)),
+        Ok(ForgetOutcome::NotFound) => refused(format!("找不到代號 {prefix}")),
+        Ok(ForgetOutcome::Ambiguous(list)) => {
+            let mut out = format!("代號 {prefix} 對到不只一件，請用完整一點的代號：");
+            for x in &list {
+                out.push_str(&format!("\n[{}] {}", x.id, x.memory));
+            }
+            refused(out)
         }
-        out
-    };
-    let Some(prefix) = memory::as_id_prefix(target) else {
-        return match m.search(target, MEMORY_TOP_K).await {
-            Ok(found) if found.is_empty() => "我不記得這件事".to_owned(),
-            Ok(found) => with_ids("要忘記哪一件？請說「hearth 忘記 <代號>」：", &found, false),
-            Err(err) => memory_down(err, "search"),
-        };
-    };
-    match m.forget(&prefix).await {
-        Ok(ForgetOutcome::Forgotten(x)) => format!("已忘記：{}", x.memory),
-        Ok(ForgetOutcome::NotFound) => format!("找不到代號 {prefix}（hearth 記憶清單 可查）"),
-        Ok(ForgetOutcome::Ambiguous(list)) => with_ids(
-            &format!("代號 {prefix} 對到不只一件，請用完整一點的代號："),
-            &list,
-            true,
-        ),
         Err(err) => memory_down(err, "forget"),
     }
 }
 
 /// Mem0 failures degrade to a message, like AI failures, rather than the
 /// generic error reply.
-fn memory_down(err: anyhow::Error, op: &str) -> String {
+fn memory_down(err: anyhow::Error, op: &str) -> Outcome {
     tracing::error!(error = format!("{err:#}"), op, "memory call failed");
-    MEMORY_DOWN.to_owned()
+    show(MEMORY_DOWN)
 }
 
 /// Memos shown in the 「今天」 bubble; 清單 lists them all.
@@ -368,7 +482,7 @@ async fn today(state: &AppState, now: Timestamp) -> Result<Message> {
     let tz = &state.tz;
     let date = local_date(now, tz);
     let chores = chores::day_status(&state.db, date).await?;
-    let daily = reminders::daily_on(&state.db, date, tz).await?;
+    let due = reminders::on_date(&state.db, date, tz).await?;
     let deferred = reminders::deferred(&state.db, now - DEFERRED_WINDOW).await?;
     let open = memos::open(&state.db).await?;
 
@@ -407,9 +521,9 @@ async fn today(state: &AppState, now: Timestamp) -> Result<Message> {
                          "contents": [{"type": "text", "text": label, "wrap": true, "gravity": "center"}, right]}));
     }
 
-    if !daily.is_empty() {
-        let mut text = String::from("每天的提醒：");
-        for r in &daily {
+    if !due.is_empty() {
+        let mut text = String::from("今天的提醒：");
+        for r in &due {
             text.push_str(&format!(
                 "\n{} {}{}",
                 hhmm(r.fire_at, tz),
@@ -481,21 +595,21 @@ fn memo_list(open: &[memos::Memo], limit: usize) -> String {
 }
 
 /// Remembered facts with the id prefix forget takes.
-async fn memory_list(state: &AppState) -> String {
+async fn memory_list(state: &AppState) -> Outcome {
     let Some(m) = &state.memory else {
-        return MEMORY_OFF.to_owned();
+        return show(MEMORY_OFF);
     };
     match m.list().await {
-        Ok(l) if l.memories.is_empty() => "目前沒有記住任何事".to_owned(),
+        Ok(l) if l.memories.is_empty() => show("目前沒有記住任何事"),
         Ok(l) => {
-            let mut out = String::from("記住的事（刪除：hearth 忘記 <代號>）：");
+            let mut out = String::from("記住的事（要刪除請說「忘記」加代號）：");
             for x in &l.memories {
                 out.push_str(&format!("\n[{}] {}", x.short_id(), x.memory));
             }
             if l.total > l.memories.len() {
                 out.push_str(&format!("\n…還有 {} 件未列出", l.total - l.memories.len()));
             }
-            out
+            show(out)
         }
         Err(err) => memory_down(err, "list"),
     }
@@ -543,7 +657,7 @@ async fn reminder_list(state: &AppState, now: Timestamp) -> Result<String> {
 
 /// Who an occurrence tags: "（@Vicky，輪流）", "（@Jonathan @Vicky）", or
 /// nothing when it tags no one.
-fn mentions(r: &reminders::Reminder) -> String {
+pub(super) fn mentions(r: &reminders::Reminder) -> String {
     if r.people.is_empty() {
         return String::new();
     }
@@ -552,13 +666,27 @@ fn mentions(r: &reminders::Reminder) -> String {
     format!("（{}{turns}）", at.join(" "))
 }
 
-/// "每天 08:00" for a daily reminder, else its date and time.
-fn reminder_when(r: &reminders::Reminder, now: Timestamp, tz: &TimeZone) -> String {
-    if r.daily {
-        format!("每天 {}", hhmm(r.fire_at, tz))
-    } else {
-        local_datetime_label(r.fire_at, now, tz)
-    }
+/// "每天 08:00", "每週一、三 08:00", "每月 5 號 08:00"; a one-off's date and
+/// time.
+pub(super) fn reminder_when(r: &reminders::Reminder, now: Timestamp, tz: &TimeZone) -> String {
+    const WORKDAYS: [Weekday; 5] = [
+        Weekday::Monday,
+        Weekday::Tuesday,
+        Weekday::Wednesday,
+        Weekday::Thursday,
+        Weekday::Friday,
+    ];
+    let every = match &r.repeat {
+        Repeat::Once => return local_datetime_label(r.fire_at, now, tz),
+        Repeat::Daily => "每天".to_owned(),
+        Repeat::Weekly(days) if days[..] == WORKDAYS => "平日".to_owned(),
+        Repeat::Weekly(days) => {
+            let days: Vec<&str> = days.iter().map(|d| weekday_zh(*d)).collect();
+            format!("每週{}", days.join("、"))
+        }
+        Repeat::Monthly(day) => format!("每月 {day} 號"),
+    };
+    format!("{every} {}", hhmm(r.fire_at, tz))
 }
 
 /// "12/18（五）18:00" in the business time zone, with the year in front
@@ -580,13 +708,13 @@ pub(crate) fn local_datetime_label(t: Timestamp, now: Timestamp, tz: &TimeZone) 
     )
 }
 
-fn hhmm(t: Timestamp, tz: &TimeZone) -> String {
+pub(super) fn hhmm(t: Timestamp, tz: &TimeZone) -> String {
     t.to_zoned_datetime(tz.clone())
         .strftime("%H:%M")
         .to_string()
 }
 
-fn weekday_zh(w: Weekday) -> &'static str {
+pub(super) fn weekday_zh(w: Weekday) -> &'static str {
     match w {
         Weekday::Monday => "一",
         Weekday::Tuesday => "二",
@@ -632,12 +760,28 @@ mod tests {
     }
 
     async fn act(s: &AppState, uid: Option<&str>, action: Action) -> String {
-        text_of(run(s, uid, action, now()).await.unwrap())
+        match run(s, uid, action, now()).await.unwrap() {
+            Outcome::Show(m) => text_of(m),
+            Outcome::Data(text) | Outcome::Refused(text) => text,
+        }
     }
 
     fn bind(slug: &str) -> Action {
         Action::Bind { slug: slug.into() }
     }
+
+    /// Set for 2026-12-`day`.
+    fn remind(day: i8, hour: i8, text: &str, repeat: Repeat) -> NewReminder {
+        NewReminder {
+            at: jiff::civil::date(2026, 12, day).at(hour, 0, 0, 0),
+            text: text.into(),
+            repeat,
+            assignees: vec![],
+            rotate: false,
+        }
+    }
+
+    const BRUSHED: Action = Action::Brushed { by: None };
 
     fn memo(text: &str) -> Action {
         Action::AddMemo { text: text.into() }
@@ -688,19 +832,19 @@ mod tests {
         assert!(act(&s, None, Action::Today).await.starts_with("今天 12/12"));
         for action in [
             memo("買飼料"),
-            Action::Brushed,
+            BRUSHED,
+            Action::UndoBrushed,
+            Action::ReopenMemo { id: 1 },
             Action::CompleteMemo { id: 1 },
             Action::CancelReminder { id: 1 },
             Action::Remember { text: "x".into() },
             Action::Forget {
-                target: "ab12cd34".into(),
+                id: "ab12cd34".into(),
             },
-            Action::Reminder {
-                at: jiff::civil::date(2026, 12, 20).at(9, 0, 0, 0),
-                text: "x".into(),
-                daily: false,
-                assignees: vec![],
-                rotate: false,
+            Action::Reminder(remind(20, 9, "x", Repeat::Once)),
+            Action::EditReminder {
+                id: 1,
+                change: ReminderChange::default(),
             },
         ] {
             assert!(
@@ -708,7 +852,7 @@ mod tests {
                 "person-scoped actions need a bound account"
             );
         }
-        assert_eq!(act(&s, None, Action::Brushed).await, NO_USER_ID);
+        assert_eq!(act(&s, None, BRUSHED).await, NO_USER_ID);
     }
 
     #[sqlx::test]
@@ -753,13 +897,7 @@ mod tests {
         let set = act(
             &s,
             Some("Uj"),
-            Action::Reminder {
-                at: jiff::civil::date(2026, 12, 13).at(9, 0, 0, 0),
-                text: "繳電費".into(),
-                daily: false,
-                assignees: vec![],
-                rotate: false,
-            },
+            Action::Reminder(remind(13, 9, "繳電費", Repeat::Once)),
         )
         .await;
         assert!(
@@ -769,28 +907,16 @@ mod tests {
         let past = act(
             &s,
             Some("Uj"),
-            Action::Reminder {
-                at: jiff::civil::date(2026, 12, 12).at(9, 0, 0, 0),
-                text: "x".into(),
-                daily: false,
-                assignees: vec![],
-                rotate: false,
-            },
+            Action::Reminder(remind(12, 9, "x", Repeat::Once)),
         )
         .await;
-        assert_eq!(past, "12/12（六）09:00 已經過了，要改成什麼時候？");
+        assert!(past.starts_with("2026-12-12 09:00 已經過了"), "{past}");
 
         // Daily at a time already past today starts tomorrow, not an error.
         let daily = act(
             &s,
             Some("Uj"),
-            Action::Reminder {
-                at: jiff::civil::date(2026, 12, 12).at(9, 0, 0, 0),
-                text: "吃藥".into(),
-                daily: true,
-                assignees: vec![],
-                rotate: false,
-            },
+            Action::Reminder(remind(12, 9, "吃藥", Repeat::Daily)),
         )
         .await;
         assert!(
@@ -805,12 +931,13 @@ mod tests {
     async fn reminders_mention_people_and_rotate(pool: PgPool) {
         let s = state(pool);
         act(&s, Some("Uv"), bind("vicky")).await;
-        let reminder = |daily, assignees: &[&str], rotate| Action::Reminder {
-            at: jiff::civil::date(2026, 12, 12).at(21, 0, 0, 0),
-            text: "幫維妮刷牙".into(),
-            daily,
-            assignees: assignees.iter().map(|a| a.to_string()).collect(),
-            rotate,
+        let reminder = |daily, assignees: &[&str], rotate| {
+            let repeat = if daily { Repeat::Daily } else { Repeat::Once };
+            Action::Reminder(NewReminder {
+                assignees: assignees.iter().map(|a| a.to_string()).collect(),
+                rotate,
+                ..remind(12, 21, "幫維妮刷牙", repeat)
+            })
         };
 
         // Vicky says 「輪流」 without a start: she is today's (12/12, 09:00
@@ -834,7 +961,7 @@ mod tests {
         )
         .await;
         assert!(
-            set.contains("21:00 幫維妮刷牙（@Vicky @Jonathan）\n"),
+            set.ends_with("21:00 幫維妮刷牙（@Vicky @Jonathan）"),
             "{set}"
         );
 
@@ -845,13 +972,13 @@ mod tests {
         );
         let today = act(&s, None, Action::Today).await;
         assert!(
-            today.contains("每天的提醒：\n21:00 幫維妮刷牙（@Vicky，輪流）\n21:00 幫維妮刷牙（@Jonathan，輪流）"),
+            today.contains("今天的提醒：\n21:00 幫維妮刷牙（@Vicky，輪流）\n21:00 幫維妮刷牙（@Jonathan，輪流）\n21:00 幫維妮刷牙（@Vicky @Jonathan）"),
             "{today}"
         );
 
         assert_eq!(
             act(&s, Some("Uv"), reminder(true, &["bob"], true)).await,
-            "找不到「bob」，可以提醒的人：jonathan、vicky"
+            "找不到「bob」，家裡的人：jonathan、vicky"
         );
     }
 
@@ -880,11 +1007,11 @@ mod tests {
 
         // Jonathan brushes on Vicky's day; recorded as him.
         assert_eq!(
-            act(&s, Some("Uj"), Action::Brushed).await,
+            act(&s, Some("Uj"), BRUSHED).await,
             "維妮刷牙 完成，記錄為 Jonathan"
         );
         assert_eq!(
-            act(&s, Some("Uv"), Action::Brushed).await,
+            act(&s, Some("Uv"), BRUSHED).await,
             "維妮刷牙 已由 Jonathan 在 20:00 完成",
             "second report shows the first completion"
         );
@@ -915,7 +1042,7 @@ mod tests {
             .await
             .unwrap();
         let on_18th: Timestamp = "2026-12-18T12:00:00Z".parse().unwrap();
-        let Message::Flex { alt_text, contents } =
+        let Outcome::Show(Message::Flex { alt_text, contents }) =
             run(&s, None, Action::Today, on_18th).await.unwrap()
         else {
             panic!("expected Flex");
@@ -945,7 +1072,7 @@ mod tests {
         for i in 0..12 {
             act(&s, Some("Uj"), memo(&format!("項目{i}"))).await;
         }
-        let Message::Flex { alt_text, contents } =
+        let Outcome::Show(Message::Flex { alt_text, contents }) =
             run(&s, None, Action::Today, now()).await.unwrap()
         else {
             panic!("expected Flex");
@@ -1064,23 +1191,26 @@ mod tests {
             .await;
         let mut s = state(pool);
         assert_eq!(act(&s, None, Action::ListMemories).await, MEMORY_OFF);
-        s.memory = Some(memory::MemoryClient::new("m".into(), Some(mem0.uri())));
+        s.memory = Some(crate::memory::MemoryClient::new(
+            "m".into(),
+            Some(mem0.uri()),
+        ));
 
         assert_eq!(
             act(&s, Some("U9"), Action::ListMemories).await,
-            "記住的事（刪除：hearth 忘記 <代號>）：\n[ab12cd34] 維妮對雞肉過敏\n…還有 50 件未列出",
+            "記住的事（要刪除請說「忘記」加代號）：\n[ab12cd34] 維妮對雞肉過敏\n…還有 50 件未列出",
             "read-only: open to unbound accounts"
         );
         assert_eq!(
             act(
                 &s,
                 Some("U9"),
-                Action::Answer {
-                    question: "維妮對什麼過敏？".into()
+                Action::SearchMemory {
+                    query: "維妮對什麼過敏？".into()
                 }
             )
             .await,
-            "我記得：\n・維妮對雞肉過敏"
+            "最接近的幾件（不一定相關，無關的不要用）：\n[ab12cd34] 維妮對雞肉過敏"
         );
 
         act(&s, Some("Uv"), bind("vicky")).await;
@@ -1095,22 +1225,97 @@ mod tests {
             .await,
             "已記住：維妮對雞肉過敏"
         );
-        let forget = |target: &str| Action::Forget {
-            target: target.into(),
-        };
-        // A description only lists candidates; nothing is deleted.
-        assert_eq!(
-            act(&s, Some("Uv"), forget("過敏那件")).await,
-            "要忘記哪一件？請說「hearth 忘記 <代號>」：\n[ab12cd34] 維妮對雞肉過敏"
-        );
+        let forget = |id: &str| Action::Forget { id: id.into() };
         assert_eq!(
             act(&s, Some("Uv"), forget("ffffffff")).await,
-            "找不到代號 ffffffff（hearth 記憶清單 可查）"
+            "找不到代號 ffffffff"
         );
         assert_eq!(
-            act(&s, Some("Uv"), forget("[AB12CD34]")).await,
+            act(&s, Some("Uv"), forget("ab12cd34")).await,
             "已忘記：維妮對雞肉過敏"
         );
+    }
+
+    #[sqlx::test]
+    async fn brushing_is_recorded_for_whoever_did_it(pool: PgPool) {
+        let s = state(pool);
+        act(&s, Some("Uj"), bind("jonathan")).await;
+        let by = |slug: &str| Action::Brushed {
+            by: Some(slug.into()),
+        };
+        assert_eq!(
+            act(&s, Some("Uj"), by("vicky")).await,
+            "維妮刷牙 完成，記錄為 Vicky"
+        );
+        assert!(
+            act(&s, Some("Uj"), Action::UndoBrushed)
+                .await
+                .contains("改回未完成")
+        );
+        assert!(
+            act(&s, Some("Uj"), by("bob"))
+                .await
+                .contains("找不到「bob」")
+        );
+        assert_eq!(
+            act(&s, Some("Uj"), BRUSHED).await,
+            "維妮刷牙 完成，記錄為 Jonathan"
+        );
+    }
+
+    #[sqlx::test]
+    async fn reminders_can_be_edited_and_repeat_weekly_or_monthly(pool: PgPool) {
+        let s = state(pool);
+        act(&s, Some("Uj"), bind("jonathan")).await;
+        let weekly = Repeat::Weekly(vec![Weekday::Wednesday]);
+        let set = act(
+            &s,
+            Some("Uj"),
+            Action::Reminder(NewReminder {
+                rotate: true,
+                ..remind(12, 20, "倒垃圾", weekly)
+            }),
+        )
+        .await;
+        assert!(
+            set.contains("：每週三 20:00 倒垃圾\n下一次 12/16（三）20:00 @Jonathan，之後每次輪流"),
+            "{set}"
+        );
+        let id: i64 = set["已設定提醒 #".len()..]
+            .split('：')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let edit = |change| Action::EditReminder { id, change };
+
+        let moved = act(
+            &s,
+            Some("Uj"),
+            edit(ReminderChange {
+                repeat: Some(Repeat::Monthly(31)),
+                rotate: Some(false),
+                assignees: Some(vec![]),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(
+            moved.starts_with(&format!(
+                "已修改提醒 #{id}：每月 31 號 20:00 倒垃圾\n下一次 12/31（四）20:00\n"
+            )),
+            "{moved}"
+        );
+        let once = edit(ReminderChange {
+            repeat: Some(Repeat::Once),
+            ..Default::default()
+        });
+        assert!(act(&s, Some("Uj"), once).await.contains("需要日期和時間"));
+        let missing = Action::EditReminder {
+            id: 9999,
+            change: ReminderChange::default(),
+        };
+        assert!(act(&s, Some("Uj"), missing).await.contains("找不到"));
     }
 
     #[tokio::test]

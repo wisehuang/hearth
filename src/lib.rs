@@ -6,6 +6,7 @@ pub mod handlers;
 pub mod line;
 pub mod memory;
 pub mod scheduler;
+pub mod tools;
 
 use std::sync::Arc;
 

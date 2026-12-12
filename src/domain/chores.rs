@@ -43,6 +43,15 @@ pub struct Done {
     pub at: Timestamp,
 }
 
+/// One chore on one date, as [`between`] reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DayChore {
+    pub date: Date,
+    pub name: String,
+    pub assignee: Option<String>,
+    pub done: Option<Done>,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum CompleteOutcome {
     Completed(ChoreStatus),
@@ -94,6 +103,92 @@ pub async fn ensure_day(pool: &PgPool, date: Date) -> Result<()> {
 pub async fn day_status(pool: &PgPool, date: Date) -> Result<Vec<ChoreStatus>> {
     ensure_day(pool, date).await?;
     load(pool, Some(date), None).await
+}
+
+/// Every chore on each date `from..=to`, oldest first, with who is (or was)
+/// on duty and who did it. Read-only: dates without instances get their
+/// rota assignee computed, so looking ahead never freezes a future rota.
+pub async fn between(pool: &PgPool, from: Date, to: Date) -> Result<Vec<DayChore>> {
+    let persons = sqlx::query!("SELECT id, display_name FROM persons ORDER BY rota_order")
+        .fetch_all(pool)
+        .await?;
+    let rota: Vec<i64> = persons.iter().map(|p| p.id).collect();
+    let chores = sqlx::query!(
+        "SELECT id, name, rotation, rota_start_date, rota_start_person_id
+         FROM chores ORDER BY due_local_time, key"
+    )
+    .fetch_all(pool)
+    .await?;
+    let instances = sqlx::query!(
+        r#"SELECT ci.chore_id AS "chore_id!", ci.date AS "date!", pa.display_name AS "assignee?",
+                  pd.display_name AS "done_by?", ci.done_at
+           FROM chore_instances ci
+           LEFT JOIN persons pa ON pa.id = ci.assignee_person_id
+           LEFT JOIN persons pd ON pd.id = ci.done_by_person_id
+           WHERE ci.date BETWEEN $1 AND $2"#,
+        from.to_sqlx(),
+        to.to_sqlx()
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::new();
+    let mut date = from;
+    while date <= to {
+        for c in &chores {
+            let found = instances
+                .iter()
+                .find(|i| i.chore_id == c.id && i.date.to_jiff() == date);
+            let (assignee, done) = match found {
+                Some(i) => (
+                    i.assignee.clone(),
+                    i.done_by.clone().zip(i.done_at).map(|(by, at)| Done {
+                        by,
+                        at: at.to_jiff(),
+                    }),
+                ),
+                None => {
+                    let on_duty = match (
+                        c.rotation.as_str(),
+                        c.rota_start_date,
+                        c.rota_start_person_id,
+                    ) {
+                        ("alternate_daily", Some(start), Some(first)) => {
+                            rota_assignee(&rota, start.to_jiff(), first, date)
+                        }
+                        _ => None,
+                    };
+                    let name = on_duty
+                        .and_then(|id| persons.iter().find(|p| p.id == id))
+                        .map(|p| p.display_name.clone());
+                    (name, None)
+                }
+            };
+            out.push(DayChore {
+                date,
+                name: c.name.clone(),
+                assignee,
+                done,
+            });
+        }
+        date = date.tomorrow()?;
+    }
+    Ok(out)
+}
+
+/// Takes back `date`'s completion of chore `key`. `false` if it was not done.
+pub async fn undo_by_key(pool: &PgPool, date: Date, key: &str) -> Result<bool> {
+    Ok(sqlx::query!(
+        "UPDATE chore_instances ci SET done_by_person_id = NULL, done_at = NULL
+         FROM chores c
+         WHERE c.id = ci.chore_id AND c.key = $1 AND ci.date = $2 AND ci.done_at IS NOT NULL",
+        key,
+        date.to_sqlx()
+    )
+    .execute(pool)
+    .await?
+    .rows_affected()
+        > 0)
 }
 
 /// Marks `date`'s instance of chore `key` done by `person_id` at `at`.
@@ -321,5 +416,29 @@ mod tests {
             "2026-12-18T10:00:00Z".parse::<Timestamp>().unwrap()
         );
         assert_eq!(row.payload["text"], "記得帶維妮去看醫生");
+    }
+
+    #[sqlx::test]
+    async fn looking_ahead_is_read_only_and_completion_can_be_undone(pool: PgPool) {
+        let v = person_id(&pool, "vicky").await;
+        let day = date(2026, 12, 12);
+        complete_by_key(&pool, day, "brush", v, AT).await.unwrap();
+        let days = between(&pool, day, date(2026, 12, 14)).await.unwrap();
+        let who: Vec<_> = days
+            .iter()
+            .map(|d| d.assignee.as_deref().unwrap())
+            .collect();
+        assert_eq!(who, ["Vicky", "Jonathan", "Vicky"]);
+        assert_eq!(days[0].done.as_ref().unwrap().by, "Vicky");
+        assert_eq!(days[1].done, None);
+        let rows = sqlx::query_scalar!(r#"SELECT COUNT(*) AS "n!" FROM chore_instances"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1, "no instance created for a future date");
+
+        assert!(undo_by_key(&pool, day, "brush").await.unwrap());
+        assert!(!undo_by_key(&pool, day, "brush").await.unwrap());
+        assert_eq!(day_status(&pool, day).await.unwrap()[0].done, None);
     }
 }

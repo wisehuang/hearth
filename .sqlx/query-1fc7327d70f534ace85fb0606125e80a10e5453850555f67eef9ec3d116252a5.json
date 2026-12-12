@@ -1,0 +1,100 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT next_fire_at, local_time, text, person_ids, rota_start_date, weekdays, month_day\n         FROM daily_reminders WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "next_fire_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "daily_reminders",
+            "name": "next_fire_at"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "local_time",
+        "type_info": "Time",
+        "origin": {
+          "Table": {
+            "table": "daily_reminders",
+            "name": "local_time"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "text",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "daily_reminders",
+            "name": "text"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "person_ids",
+        "type_info": "Int8Array",
+        "origin": {
+          "Table": {
+            "table": "daily_reminders",
+            "name": "person_ids"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "rota_start_date",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "daily_reminders",
+            "name": "rota_start_date"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "weekdays",
+        "type_info": "Int2Array",
+        "origin": {
+          "Table": {
+            "table": "daily_reminders",
+            "name": "weekdays"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "month_day",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "daily_reminders",
+            "name": "month_day"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "1fc7327d70f534ace85fb0606125e80a10e5453850555f67eef9ec3d116252a5"
+}

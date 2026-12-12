@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO conversation (at, role, text, line_message_id, awaiting_user_id)\n         VALUES ($1, 'assistant', $2, $3, $4)\n         ON CONFLICT (line_message_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f4a8bda6447d57e88bc8e611c3c8036817fc926575eb894b0f6fe4bbb1bdf791"
+}

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO daily_reminders (local_time, text, next_fire_at, person_ids, rota_start_date)\n         VALUES ($1, $2, $3, $4, $5) RETURNING id",
+  "query": "INSERT INTO daily_reminders\n             (id, local_time, text, next_fire_at, person_ids, rota_start_date, weekdays, month_day)\n         VALUES (COALESCE($1, nextval('scheduled_pushes_id_seq')), $2, $3, $4, $5, $6, $7, $8)\n         RETURNING id",
   "describe": {
     "columns": [
       {
@@ -17,16 +17,19 @@
     ],
     "parameters": {
       "Left": [
+        "Int8",
         "Time",
         "Text",
         "Timestamptz",
         "Int8Array",
-        "Date"
+        "Date",
+        "Int2Array",
+        "Int2"
       ]
     },
     "nullable": [
       false
     ]
   },
-  "hash": "6c2d6abf3758d3dde7e5d3c80efce1152a86bf70b96ce6a4f4fbe5f9fc92f79b"
+  "hash": "919c73da630086f206d6b3c135e47992e63cd14c2f9967ae4641ddb52fe46562"
 }

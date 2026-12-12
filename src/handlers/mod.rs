@@ -2,6 +2,7 @@
 
 pub mod assistant;
 pub mod commands;
+pub mod snapshot;
 
 use std::sync::Arc;
 
@@ -11,6 +12,7 @@ use axum::http::{HeaderMap, StatusCode};
 
 use crate::AppState;
 use crate::domain::conversation;
+use crate::handlers::assistant::{Reply, Request};
 use crate::line::client::Message;
 use crate::line::webhook::{
     Event, EventKind, Message as InboundMessage, Payload, Source, verify_signature,
@@ -88,10 +90,11 @@ async fn dispatch(state: Arc<AppState>, events: Vec<Event>) {
     }
 }
 
-/// One event from the allowed group. Text addressed to the bot ("hearth …",
-/// @-mention, or a reply quoting a bot message) goes to the AI, which picks
-/// the action; anything else is chat and stays local. Postbacks are 「今天」
-/// button taps. Every reply is recorded as conversation context.
+/// One event from the allowed group. Text for the bot ("hearth …",
+/// @-mention, a reply quoting a bot message, or the next thing said by
+/// someone the bot just asked a question) goes to the AI; anything else is
+/// chat and stays local. Postbacks are 「今天」 button taps. Every reply is
+/// recorded as conversation context.
 async fn handle(state: &AppState, event: &Event) {
     let user_id = match &event.source {
         Source::Group { user_id, .. } => user_id.as_deref(),
@@ -101,7 +104,7 @@ async fn handle(state: &AppState, event: &Event) {
     let result = match &event.kind {
         EventKind::Postback { postback } => commands::postback(state, user_id, &postback.data, now)
             .await
-            .map(|r| r.map(Message::text)),
+            .map(|r| r.map(Reply::text)),
         EventKind::Message {
             message:
                 message @ InboundMessage::Text {
@@ -111,18 +114,32 @@ async fn handle(state: &AppState, event: &Event) {
                 },
         } => {
             let quoted = quoted_message_id.as_deref();
+            let asked = was_asked(state, user_id, now).await;
             let request = match assistant::trigger(text, message.mentions_bot()) {
-                Some(request) => Some(request),
+                Some(request) => Some((request, false)),
                 None => match quoted {
-                    Some(q) if quotes_bot(state, q).await => Some(text.trim()),
-                    _ => None,
+                    Some(q) if quotes_bot(state, q).await => Some((text.trim(), false)),
+                    // Quoting someone else: talking to them.
+                    Some(_) => None,
+                    None => asked.then_some((text.trim(), true)),
                 },
             };
             match request {
-                Some(request) => assistant::respond(state, user_id, request, quoted, now)
+                Some((text, maybe_chat)) => {
+                    let request = Request {
+                        user_id,
+                        text,
+                        quoted,
+                        maybe_chat,
+                    };
+                    assistant::respond(state, request, now).await
+                }
+                None => Ok(commands::bind_prompt_once(state, user_id)
                     .await
-                    .map(Some),
-                None => Ok(commands::bind_prompt_once(state, user_id).await),
+                    .map(|m| Reply {
+                        messages: vec![m],
+                        awaiting_answer: false,
+                    })),
             }
         }
         _ => {
@@ -135,25 +152,47 @@ async fn handle(state: &AppState, event: &Event) {
         Ok(None) => return,
         Err(err) => {
             tracing::error!(error = format!("{err:#}"), event_id = %event.webhook_event_id, "command failed");
-            Message::text("出了點問題，請稍後再試")
+            Reply::text("出了點問題，請稍後再試")
         }
     };
     let Some(token) = &event.reply_token else {
         return;
     };
-    match state.line.reply(token, std::slice::from_ref(&reply)).await {
+    match state.line.reply(token, &reply.messages).await {
         Ok(ids) => {
             let at = jiff::Timestamp::now();
-            let id = ids.first().map(String::as_str);
-            if let Err(err) = conversation::record_bot(&state.db, at, reply.plain_text(), id).await
-            {
-                tracing::warn!(error = %err, "recording reply failed");
+            // The question, if any, is in the last message.
+            let awaiting = user_id.filter(|_| reply.awaiting_answer);
+            let last = reply.messages.len().saturating_sub(1);
+            for (i, message) in reply.messages.iter().enumerate() {
+                let id = ids.get(i).map(String::as_str);
+                let awaiting = awaiting.filter(|_| i == last);
+                if let Err(err) =
+                    conversation::record_bot(&state.db, at, message.plain_text(), id, awaiting)
+                        .await
+                {
+                    tracing::warn!(error = %err, "recording reply failed");
+                }
             }
         }
         Err(err) => {
             tracing::error!(error = %err, event_id = %event.webhook_event_id, "reply failed");
         }
     }
+}
+
+/// Whether the bot just asked this person something. A DB error counts as
+/// no, like in [`quotes_bot`].
+async fn was_asked(state: &AppState, user_id: Option<&str>, now: jiff::Timestamp) -> bool {
+    let Some(uid) = user_id else {
+        return false;
+    };
+    conversation::take_awaited(&state.db, uid, now)
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "open question lookup failed");
+            false
+        })
 }
 
 /// Whether `quoted` is a message the bot sent. A DB error counts as no:

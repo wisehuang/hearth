@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO scheduled_pushes (kind, fire_at, payload) VALUES ('reminder', $1, $2) RETURNING id",
+  "query": "INSERT INTO scheduled_pushes (id, kind, fire_at, payload)\n             OVERRIDING SYSTEM VALUE\n             VALUES (COALESCE($1, nextval('scheduled_pushes_id_seq')), 'reminder', $2, $3)\n             RETURNING id",
   "describe": {
     "columns": [
       {
@@ -17,6 +17,7 @@
     ],
     "parameters": {
       "Left": [
+        "Int8",
         "Timestamptz",
         "Jsonb"
       ]
@@ -25,5 +26,5 @@
       false
     ]
   },
-  "hash": "8bf374356da5c2a514897e9f35a809445d0b00ed9784bb2d5d9b51aaf29aec65"
+  "hash": "69625614705ad7498065bbbc1e4dccfc4b15101f562247c9c9870c68e8d068fe"
 }

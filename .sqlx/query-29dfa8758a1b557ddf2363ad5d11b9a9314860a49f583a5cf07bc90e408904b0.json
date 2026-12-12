@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE chore_instances ci SET done_by_person_id = NULL, done_at = NULL\n         FROM chores c\n         WHERE c.id = ci.chore_id AND c.key = $1 AND ci.date = $2 AND ci.done_at IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Date"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "29dfa8758a1b557ddf2363ad5d11b9a9314860a49f583a5cf07bc90e408904b0"
+}
