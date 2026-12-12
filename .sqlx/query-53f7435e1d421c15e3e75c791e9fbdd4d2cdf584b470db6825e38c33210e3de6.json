@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM daily_reminders WHERE id = $1 AND next_fire_at = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "53f7435e1d421c15e3e75c791e9fbdd4d2cdf584b470db6825e38c33210e3de6"
+}

@@ -122,8 +122,8 @@ pub async fn run(
         | Action::Remember { .. }
         | Action::Forget { .. } => match (&person, user_id) {
             (Some(p), _) => person_action(state, action, p, now).await?,
-            (None, Some(_)) => show(bind_hint(state).await?),
-            (None, None) => show(NO_USER_ID),
+            (None, Some(_)) => refused(bind_hint(state).await?),
+            (None, None) => refused(NO_USER_ID),
         },
     })
 }
@@ -288,15 +288,8 @@ fn unknown_person(slug: &str, members: &[Person]) -> Outcome {
     refused(format!("找不到「{slug}」，家裡的人：{}", known.join("、")))
 }
 
-/// Person ids for `slugs`. With `rotate`, decision 2026-12-11: with no one
-/// named the speaker starts; everyone not named follows in rota order, so a
-/// rota always covers everyone.
-fn who(
-    slugs: &[String],
-    rotate: bool,
-    speaker: &Person,
-    members: &[Person],
-) -> Result<Vec<i64>, Outcome> {
+/// Person ids for `slugs`.
+fn who(slugs: &[String], members: &[Person]) -> Result<Vec<i64>, Outcome> {
     let mut ids = Vec::new();
     for slug in slugs {
         match members.iter().find(|m| &m.slug == slug) {
@@ -304,17 +297,22 @@ fn who(
             None => return Err(unknown_person(slug, members)),
         }
     }
-    if rotate {
-        if ids.is_empty() {
-            ids.push(speaker.id);
-        }
-        for m in members {
-            if !ids.contains(&m.id) {
-                ids.push(m.id);
-            }
+    Ok(ids)
+}
+
+/// Who takes turns, given who was named. Decision 2026-12-11: with no one
+/// named the speaker starts; everyone not named follows in rota order, so a
+/// rota always covers everyone.
+fn rota(mut ids: Vec<i64>, speaker: &Person, members: &[Person]) -> Vec<i64> {
+    if ids.is_empty() {
+        ids.push(speaker.id);
+    }
+    for m in members {
+        if !ids.contains(&m.id) {
+            ids.push(m.id);
         }
     }
-    Ok(ids)
+    ids
 }
 
 async fn add_reminder(
@@ -324,7 +322,8 @@ async fn add_reminder(
     now: Timestamp,
 ) -> Result<Outcome> {
     let members = identity::persons(&state.db).await?;
-    let persons = match who(&new.assignees, new.rotate, p, &members) {
+    let persons = match who(&new.assignees, &members) {
+        Ok(ids) if new.rotate => rota(ids, p, &members),
         Ok(ids) => ids,
         Err(outcome) => return Ok(outcome),
     };
@@ -356,47 +355,68 @@ async fn edit_reminder(
     };
     let old = stored.plan;
     let repeat = change.repeat.unwrap_or_else(|| old.repeat.clone());
-    // Becoming a one-off ends the turns; otherwise they go on unless changed.
-    let rotate = change.rotate.unwrap_or(old.rotate) && repeat != Repeat::Once;
+    // Becoming a one-off or mentioning no one ends the turns; otherwise they
+    // go on unless changed.
+    let no_one = change.assignees.as_ref().is_some_and(Vec::is_empty);
+    let rotate = change.rotate.unwrap_or(old.rotate && !no_one) && repeat != Repeat::Once;
     if change.rotate == Some(true) && !rotate {
         return Ok(refused("單次提醒不能輪流"));
     }
     if repeat == Repeat::Once && old.repeat != Repeat::Once && change.at.is_none() {
         return Ok(refused("改成單次提醒需要日期和時間"));
     }
-    let persons = match change.assignees {
-        // Unchanged, or everyone who took turns is now mentioned together.
-        None if rotate == old.rotate || !rotate => old.persons.clone(),
-        named => {
-            let members = identity::persons(pool).await?;
-            match who(&named.unwrap_or_default(), rotate, p, &members) {
-                Ok(ids) => ids,
-                Err(outcome) => return Ok(outcome),
+    let members = identity::persons(pool).await?;
+    let named = match &change.assignees {
+        None => old.persons.clone(),
+        Some(slugs) => match who(slugs, &members) {
+            Ok(ids) => ids,
+            Err(outcome) => return Ok(outcome),
+        },
+    };
+    let persons = if rotate {
+        rota(named, p, &members)
+    } else {
+        named
+    };
+    // Naming people says whose turn is next, even if the order stays the same.
+    let keep_rota = stored
+        .rota_start
+        .filter(|_| change.assignees.is_none() && repeat == old.repeat);
+    // A new rhythm starts now, not at the old one's next occurrence; and on
+    // a day it can still go out, since the first turn is for that day.
+    let at = match change.at {
+        Some(at) => at,
+        None if repeat == old.repeat => old.at,
+        None => {
+            let at = local_date(now, tz).to_datetime(old.at.time());
+            if at.to_zoned_datetime(tz.clone())?.timestamp() > now {
+                at
+            } else {
+                at.date().tomorrow()?.to_datetime(at.time())
             }
         }
     };
-    let keep_rota = stored
-        .rota_start
-        .filter(|_| persons == old.persons && repeat == old.repeat);
     let plan = Plan {
-        at: change.at.unwrap_or(old.at),
+        at,
         text: change.text.unwrap_or(old.text),
         persons,
         repeat,
         rotate,
     };
     Ok(
-        match reminders::replace(pool, id, &plan, keep_rota, now, tz).await? {
+        match reminders::replace(pool, id, stored.fire_at, &plan, keep_rota, now, tz).await? {
             ReplaceOutcome::Replaced(r) => show(reminder_receipt("已修改提醒", &r, now, tz)),
             ReplaceOutcome::Past => past(&plan),
-            ReplaceOutcome::NotPending => refused(format!("提醒 #{id} 正在送出，無法修改")),
+            ReplaceOutcome::NotPending => {
+                refused(format!("提醒 #{id} 剛好正在送出，沒有修改，請再說一次"))
+            }
         },
     )
 }
 
 fn past(plan: &Plan) -> Outcome {
     refused(format!(
-        "{} 已經過了，問使用者要改成什麼時候",
+        "{} 已經過了，沒有設定",
         plan.at.strftime("%Y-%m-%d %H:%M")
     ))
 }
@@ -482,7 +502,7 @@ async fn today(state: &AppState, now: Timestamp) -> Result<Message> {
     let tz = &state.tz;
     let date = local_date(now, tz);
     let chores = chores::day_status(&state.db, date).await?;
-    let due = reminders::on_date(&state.db, date, tz).await?;
+    let due = reminders::on_date(&state.db, date, now, tz).await?;
     let deferred = reminders::deferred(&state.db, now - DEFERRED_WINDOW).await?;
     let open = memos::open(&state.db).await?;
 
@@ -1311,6 +1331,76 @@ mod tests {
             ..Default::default()
         });
         assert!(act(&s, Some("Uj"), once).await.contains("需要日期和時間"));
+
+        // Back to weekly: this Wednesday, not the first one after 12/31.
+        let weekly = act(
+            &s,
+            Some("Uj"),
+            edit(ReminderChange {
+                repeat: Some(Repeat::Weekly(vec![Weekday::Wednesday])),
+                assignees: Some(vec!["vicky".into()]),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(
+            weekly.contains("下一次 12/16（三）20:00 @Vicky\n"),
+            "{weekly}"
+        );
+        // Taking turns starts with whoever it already mentioned.
+        let turns = act(
+            &s,
+            Some("Uj"),
+            edit(ReminderChange {
+                rotate: Some(true),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(turns.contains("@Vicky，之後每次輪流"), "{turns}");
+        // 12/16 was Vicky's, so 12/23 is Jonathan's. Naming Vicky gives it to
+        // her, although the order of the two stays the same.
+        let sent: Timestamp = "2026-12-16T12:00:30Z".parse().unwrap();
+        reminders::enqueue_recurring(&s.db, sent, &s.tz)
+            .await
+            .unwrap();
+        let list = act(&s, None, Action::ListReminders).await;
+        assert!(list.contains("倒垃圾（@Jonathan，輪流）"), "{list}");
+        let named = edit(ReminderChange {
+            assignees: Some(vec!["vicky".into()]),
+            ..Default::default()
+        });
+        let Outcome::Show(named) = run(&s, Some("Uj"), named, sent).await.unwrap() else {
+            panic!()
+        };
+        let named = text_of(named);
+        assert!(named.contains("下一次 12/23（三）20:00 @Vicky"), "{named}");
+        // Made daily after today's time has passed: the first push, which is
+        // tomorrow's, goes to the one named.
+        let daily = edit(ReminderChange {
+            repeat: Some(Repeat::Daily),
+            assignees: Some(vec!["vicky".into()]),
+            ..Default::default()
+        });
+        let Outcome::Show(daily) = run(&s, Some("Uj"), daily, sent).await.unwrap() else {
+            panic!()
+        };
+        let daily = text_of(daily);
+        assert!(daily.contains("下一次 12/17（四）20:00 @Vicky"), "{daily}");
+        // Mentioning no one ends the turns.
+        let no_one = act(
+            &s,
+            Some("Uj"),
+            edit(ReminderChange {
+                assignees: Some(vec![]),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(
+            !no_one.contains('@') && !no_one.contains("輪流"),
+            "{no_one}"
+        );
         let missing = Action::EditReminder {
             id: 9999,
             change: ReminderChange::default(),

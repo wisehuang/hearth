@@ -177,7 +177,7 @@ pub fn definitions(members: &[Person]) -> Value {
             "set_reminder",
             "新增提醒，時間到會推播到群組",
             json!({
-                "at": {"type": "string", "description": "當地時間 YYYY-MM-DDTHH:MM。重複的提醒填第一次的時間"},
+                "at": {"type": "string", "description": "當地時間 YYYY-MM-DDTHH:MM。每天的提醒填今天的日期（今天的時間已過也一樣），除非使用者說從哪天開始；每週、每月的填第一次的時間"},
                 "text": {"type": "string", "description": "要提醒的事，簡短、保留原意，不含時間和人名標記"},
                 "repeat": {"type": "string", "enum": ["once", "daily", "weekly", "monthly"]},
                 "weekdays": {"type": "array", "items": {"type": "integer"},
@@ -187,7 +187,7 @@ pub fn definitions(members: &[Person]) -> Value {
                 "assignees": {"type": "array", "items": person,
                               "description": "要 @ 的人，照說的順序；「我」是說話者，「我們、大家」是所有成員；沒說要提醒誰填 []"},
                 "rotate": {"type": "boolean",
-                           "description": "輪流，每次只 @ 一人；assignees 第一位是先輪到的人（每天的提醒是今天輪到的人），沒說就填 []。單次提醒不能輪流"}
+                           "description": "輪流，每次只 @ 一人；assignees 第一位是 at 那天輪到的人，沒說就填 []。單次提醒不能輪流"}
             })
         ),
         tool(

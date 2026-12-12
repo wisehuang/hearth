@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, local_time, text, person_ids, rota_start_date, weekdays, month_day\n         FROM daily_reminders",
+  "query": "SELECT id, local_time, next_fire_at, text, person_ids, rota_start_date, weekdays, month_day\n         FROM daily_reminders",
   "describe": {
     "columns": [
       {
@@ -27,6 +27,17 @@
       },
       {
         "ordinal": 2,
+        "name": "next_fire_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "daily_reminders",
+            "name": "next_fire_at"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
         "name": "text",
         "type_info": "Text",
         "origin": {
@@ -37,7 +48,7 @@
         }
       },
       {
-        "ordinal": 3,
+        "ordinal": 4,
         "name": "person_ids",
         "type_info": "Int8Array",
         "origin": {
@@ -48,7 +59,7 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
         "name": "rota_start_date",
         "type_info": "Date",
         "origin": {
@@ -59,7 +70,7 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 6,
         "name": "weekdays",
         "type_info": "Int2Array",
         "origin": {
@@ -70,7 +81,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
         "name": "month_day",
         "type_info": "Int2",
         "origin": {
@@ -89,10 +100,11 @@
       false,
       false,
       false,
+      false,
       true,
       true,
       true
     ]
   },
-  "hash": "4f00512b570f0cd51419094b274c495ef907916410ef52192cc32a61dba5056f"
+  "hash": "cfccc57c15b1ec2585d07f22e040becbb8cda11ccf4e4730a40c69b8ed0cabfd"
 }

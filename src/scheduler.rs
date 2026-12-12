@@ -345,7 +345,10 @@ mod tests {
             .await;
         Mock::given(method("POST"))
             .and(path("/v2/bot/message/push"))
-            .respond_with(ResponseTemplate::new(push_status).set_body_json(json!({})))
+            .respond_with(
+                ResponseTemplate::new(push_status)
+                    .set_body_json(json!({"sentMessages": [{"id": "pushed"}]})),
+            )
             .mount(&server)
             .await;
         server
@@ -397,6 +400,11 @@ mod tests {
             json!({"to": "C1", "messages": [{"type": "text", "text": "記得帶維妮去看醫生"}]})
         );
         assert!(sent[0].headers.get("x-line-retry-key").is_some());
+
+        assert!(
+            conversation::is_bot_message(&pool, "pushed").await.unwrap(),
+            "a reply quoting the push reaches the bot"
+        );
 
         let logged = sqlx::query!("SELECT kind, recipients FROM push_log")
             .fetch_all(&pool)

@@ -96,9 +96,9 @@ pub struct Plan {
     pub persons: Vec<i64>,
     pub repeat: Repeat,
     /// Take turns instead of mentioning everyone. Daily: `persons[0]` is on
-    /// duty today (even if today's time has passed) and the next person each
-    /// following day. Weekly and monthly: `persons[0]` has the first
-    /// occurrence. Needs a recurring reminder and at least two persons.
+    /// duty on `at`'s date (today, even if today's time has passed) and the
+    /// next person each following day. Weekly and monthly: `persons[0]` has
+    /// the first occurrence. Needs a recurring reminder and at least two persons.
     pub rotate: bool,
 }
 
@@ -106,6 +106,8 @@ pub struct Plan {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stored {
     pub plan: Plan,
+    /// When it goes out next; [`replace`] checks that this still holds.
+    pub fire_at: Timestamp,
     /// The date of `persons[0]`'s turn, if they take turns.
     pub rota_start: Option<Date>,
 }
@@ -156,6 +158,7 @@ pub async fn find(pool: &PgPool, id: i64, tz: &TimeZone) -> Result<Option<Stored
                 repeat: Repeat::from_columns(r.weekdays, r.month_day)?,
                 rotate: rota_start.is_some(),
             },
+            fire_at: r.next_fire_at.to_jiff(),
             rota_start,
         }));
     }
@@ -177,6 +180,7 @@ pub async fn find(pool: &PgPool, id: i64, tz: &TimeZone) -> Result<Option<Stored
             repeat: Repeat::Once,
             rotate: false,
         },
+        fire_at: r.fire_at.to_jiff(),
         rota_start: None,
     }))
 }
@@ -190,12 +194,15 @@ pub enum ReplaceOutcome {
     NotPending,
 }
 
-/// Turns reminder `id` into `plan`, keeping its number. `keep_rota` is the
+/// Turns reminder `id` into `plan`, keeping its number. `was` is the stored
+/// fire time `plan` was based on: if the scheduler has moved the reminder on
+/// since, changing it could send the same occurrence twice. `keep_rota` is the
 /// stored rota start when who-takes-turns did not change, so rewording a
 /// reminder doesn't restart the turns.
 pub async fn replace(
     pool: &PgPool,
     id: i64,
+    was: Timestamp,
     plan: &Plan,
     keep_rota: Option<Date>,
     now: Timestamp,
@@ -209,10 +216,14 @@ pub async fn replace(
         None => new_rota_start(plan, fire_at, now, tz)?,
     };
     let mut tx = pool.begin().await?;
-    let rules = sqlx::query!("DELETE FROM daily_reminders WHERE id = $1", id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+    let rules = sqlx::query!(
+        "DELETE FROM daily_reminders WHERE id = $1 AND next_fire_at = $2",
+        id,
+        was.to_sqlx()
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
     // A claimed row may already be at LINE, so it is left alone.
     let queued = sqlx::query!(
         "DELETE FROM scheduled_pushes
@@ -324,7 +335,7 @@ fn new_rota_start(
     let today = local_date(now, tz);
     let first = local_date(fire_at, tz);
     Ok(Some(
-        if plan.repeat == Repeat::Daily && first <= today.tomorrow()? {
+        if plan.repeat == Repeat::Daily && plan.at.date() <= today {
             today
         } else {
             first
@@ -512,9 +523,14 @@ pub async fn upcoming(pool: &PgPool, tz: &TimeZone) -> Result<Vec<Reminder>> {
 }
 
 /// What `date` brings, by time of day: every recurring reminder that occurs
-/// on it (whether or not it has fired yet), with who it mentions that day,
-/// and the one-offs still waiting.
-pub async fn on_date(pool: &PgPool, date: Date, tz: &TimeZone) -> Result<Vec<Reminder>> {
+/// on it (whether or not it has fired by `now`), with who it mentions that
+/// day, and the one-offs still waiting.
+pub async fn on_date(
+    pool: &PgPool,
+    date: Date,
+    now: Timestamp,
+    tz: &TimeZone,
+) -> Result<Vec<Reminder>> {
     let mut out: Vec<Reminder> = upcoming(pool, tz)
         .await?
         .into_iter()
@@ -522,7 +538,7 @@ pub async fn on_date(pool: &PgPool, date: Date, tz: &TimeZone) -> Result<Vec<Rem
         .collect();
     let names = names(pool).await?;
     let rules = sqlx::query!(
-        "SELECT id, local_time, text, person_ids, rota_start_date, weekdays, month_day
+        "SELECT id, local_time, next_fire_at, text, person_ids, rota_start_date, weekdays, month_day
          FROM daily_reminders"
     )
     .fetch_all(pool)
@@ -532,11 +548,19 @@ pub async fn on_date(pool: &PgPool, date: Date, tz: &TimeZone) -> Result<Vec<Rem
         if !repeat.falls_on(date) {
             continue;
         }
+        let at = r.local_time.to_jiff();
+        let fire_at = local_timestamp(date, at, tz)?;
+        // Already past `date`: either it fired then, so it now waits for the
+        // very next occurrence, or it only starts later.
+        let next = r.next_fire_at.to_jiff();
+        if next > fire_at && (fire_at > now || next > next_fire(&repeat, at, date, fire_at, tz)?) {
+            continue;
+        }
         let rota_start = r.rota_start_date.map(|d| d.to_jiff());
         let on = on_duty(&r.person_ids, &repeat, rota_start, date);
         out.push(Reminder {
             id: r.id,
-            fire_at: local_timestamp(date, r.local_time.to_jiff(), tz)?,
+            fire_at,
             text: r.text,
             repeat,
             people: named(&names, &on),
@@ -707,7 +731,7 @@ mod tests {
         );
         assert_eq!(upcoming(&pool, &tz).await.unwrap()[0].people, ["Vicky"]);
 
-        let on = |d| on_date(&pool, d, &tz);
+        let on = |d| on_date(&pool, d, now, &tz);
         assert_eq!(
             on(jiff::civil::date(2026, 12, 12)).await.unwrap()[0].people,
             ["Jonathan"]
@@ -900,13 +924,13 @@ mod tests {
             (21, "Jonathan"),
             (23, "Vicky"),
         ] {
-            let on = on_date(&pool, jiff::civil::date(2026, 12, day), &tz)
+            let on = on_date(&pool, jiff::civil::date(2026, 12, day), now, &tz)
                 .await
                 .unwrap();
             assert_eq!(on[0].people, [who], "12/{day}");
         }
         let tuesday = jiff::civil::date(2026, 12, 15);
-        assert!(on_date(&pool, tuesday, &tz).await.unwrap().is_empty());
+        assert!(on_date(&pool, tuesday, now, &tz).await.unwrap().is_empty());
 
         // Monday's goes out and the rule moves on to Wednesday.
         enqueue_recurring(&pool, "2026-12-14T12:00:30Z".parse().unwrap(), &tz)
@@ -916,6 +940,67 @@ mod tests {
         let next = next.iter().find(|x| x.id == r.id).unwrap();
         assert_eq!(next.fire_at, "2026-12-16T12:00:00Z".parse().unwrap());
         assert_eq!(next.people, ["Vicky"]);
+    }
+
+    #[sqlx::test]
+    async fn daily_turns_start_on_the_date_asked_for(pool: PgPool) {
+        let tz = taipei();
+        let (j, v) = ids(&pool).await;
+        // 12/12 10:00, for 08:00: either way the first push is tomorrow's.
+        let now: Timestamp = "2026-12-12T02:00:00Z".parse().unwrap();
+        for (day, who) in [(12, "Vicky"), (13, "Jonathan")] {
+            let at = jiff::civil::date(2026, 12, day).at(8, 0, 0, 0);
+            let r = create(&pool, &plan(at, &[j, v], Repeat::Daily, true), now, &tz)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(r.fire_at, "2026-12-13T00:00:00Z".parse().unwrap());
+            assert_eq!(r.people, [who], "Jonathan starts on 12/{day}");
+        }
+    }
+
+    #[sqlx::test]
+    async fn a_day_lists_what_fired_but_not_what_starts_later(pool: PgPool) {
+        let tz = taipei();
+        // 12/12 10:00 Taipei; daily at 20:00 from today, tomorrow, 12/14.
+        let morning: Timestamp = "2026-12-12T02:00:00Z".parse().unwrap();
+        let mut made = Vec::new();
+        for day in [12, 13, 14] {
+            let at = jiff::civil::date(2026, 12, day).at(20, 0, 0, 0);
+            let plan = plan(at, &[], Repeat::Daily, false);
+            let r = create(&pool, &plan, morning, &tz).await.unwrap();
+            made.push(r.unwrap().id);
+        }
+        let today = jiff::civil::date(2026, 12, 12);
+        let listed = async |now| -> Vec<i64> {
+            let on = on_date(&pool, today, now, &tz).await.unwrap();
+            on.into_iter().map(|r| r.id).collect()
+        };
+        assert_eq!(listed(morning).await, made[..1]);
+        // Still listed once it has fired. Tomorrow's can't be told apart from
+        // one that fired, but the one from 12/14 can.
+        let evening: Timestamp = "2026-12-12T12:00:30Z".parse().unwrap();
+        enqueue_recurring(&pool, evening, &tz).await.unwrap();
+        assert_eq!(listed(evening).await, made[..2]);
+    }
+
+    #[sqlx::test]
+    async fn an_edit_never_resends_what_just_went_out(pool: PgPool) {
+        let tz = taipei();
+        let before: Timestamp = "2026-12-12T11:59:55Z".parse().unwrap();
+        let at = jiff::civil::date(2026, 12, 12).at(20, 0, 0, 0);
+        let r = create(&pool, &plan(at, &[], Repeat::Daily, false), before, &tz)
+            .await
+            .unwrap()
+            .unwrap();
+        let stored = find(&pool, r.id, &tz).await.unwrap().unwrap();
+        // The 20:00 push is queued between reading and changing it.
+        let after: Timestamp = "2026-12-12T12:00:01Z".parse().unwrap();
+        enqueue_recurring(&pool, after, &tz).await.unwrap();
+        let out = replace(&pool, r.id, stored.fire_at, &stored.plan, None, before, &tz);
+        assert_eq!(out.await.unwrap(), ReplaceOutcome::NotPending);
+        let next = find(&pool, r.id, &tz).await.unwrap().unwrap();
+        assert_eq!(next.fire_at, "2026-12-13T12:00:00Z".parse().unwrap());
     }
 
     #[test]
@@ -949,11 +1034,17 @@ mod tests {
         let stored = find(&pool, r.id, &tz).await.unwrap().unwrap();
         let mut new = stored.plan.clone();
         new.at = jiff::civil::date(2026, 12, 13).at(22, 0, 0, 0);
-        let ReplaceOutcome::Replaced(moved) =
-            replace(&pool, r.id, &new, stored.rota_start, day2, &tz)
-                .await
-                .unwrap()
-        else {
+        let ReplaceOutcome::Replaced(moved) = replace(
+            &pool,
+            r.id,
+            stored.fire_at,
+            &new,
+            stored.rota_start,
+            day2,
+            &tz,
+        )
+        .await
+        .unwrap() else {
             panic!()
         };
         assert_eq!(moved.id, r.id);
@@ -962,7 +1053,9 @@ mod tests {
         // Recurring to one-off and back, same number.
         new.repeat = Repeat::Once;
         new.rotate = false;
-        let once = replace(&pool, r.id, &new, None, day2, &tz).await.unwrap();
+        let once = replace(&pool, r.id, moved.fire_at, &new, None, day2, &tz)
+            .await
+            .unwrap();
         assert!(matches!(once, ReplaceOutcome::Replaced(ref x) if x.id == r.id));
         assert_eq!(
             find(&pool, r.id, &tz).await.unwrap().unwrap().plan.repeat,
@@ -971,7 +1064,9 @@ mod tests {
 
         new.at = jiff::civil::date(2026, 12, 1).at(9, 0, 0, 0);
         assert_eq!(
-            replace(&pool, r.id, &new, None, day2, &tz).await.unwrap(),
+            replace(&pool, r.id, moved.fire_at, &new, None, day2, &tz)
+                .await
+                .unwrap(),
             ReplaceOutcome::Past
         );
         assert!(find(&pool, r.id, &tz).await.unwrap().is_some(), "unchanged");
@@ -986,7 +1081,9 @@ mod tests {
         .unwrap();
         new.at = jiff::civil::date(2026, 12, 20).at(9, 0, 0, 0);
         assert_eq!(
-            replace(&pool, r.id, &new, None, day2, &tz).await.unwrap(),
+            replace(&pool, r.id, moved.fire_at, &new, None, day2, &tz)
+                .await
+                .unwrap(),
             ReplaceOutcome::NotPending
         );
     }

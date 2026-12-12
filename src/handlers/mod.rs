@@ -132,7 +132,15 @@ async fn handle(state: &AppState, event: &Event) {
                         quoted,
                         maybe_chat,
                     };
-                    assistant::respond(state, request, now).await
+                    match assistant::respond(state, request, now).await {
+                        // Fails only before doing anything. This may be plain
+                        // chat, which must never draw an error reply.
+                        Err(err) if maybe_chat => {
+                            tracing::error!(error = format!("{err:#}"), "answer not processed");
+                            Ok(None)
+                        }
+                        result => result,
+                    }
                 }
                 None => Ok(commands::bind_prompt_once(state, user_id)
                     .await

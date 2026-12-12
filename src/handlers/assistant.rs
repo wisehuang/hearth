@@ -135,7 +135,7 @@ pub async fn respond(
 ) -> Result<Option<Reply>> {
     let Request { user_id, text, .. } = request;
     if text.trim().is_empty() {
-        return Ok(Some(Reply::text(commands::HELP)));
+        return Ok((!request.maybe_chat).then(|| Reply::text(commands::HELP)));
     }
     let Some(ai) = &state.ai else {
         return Ok((!request.maybe_chat).then(|| Reply::text(AI_OFF)));
@@ -162,7 +162,9 @@ pub async fn respond(
         request: &request,
         context: &context,
         now,
-        done: HashMap::new(),
+        started: Instant::now(),
+        calls: 0,
+        added: HashMap::new(),
         shown: Vec::new(),
         refused: Vec::new(),
     };
@@ -182,21 +184,33 @@ pub async fn respond(
                 break;
             }
         };
-        input.extend(step.items);
         match step.outcome {
             Turned::Calls(calls) => {
+                // Without any text written next to the calls: nobody saw it,
+                // and OpenAI doesn't know its id (nothing is stored there).
+                input.extend(step.items.into_iter().filter(|i| i["type"] != "message"));
+                // The model has seen why the last calls did nothing, and
+                // this is its second try.
+                work.refused.clear();
                 for call in calls {
-                    let output = work.call(&call).await;
+                    let output = if Instant::now() < deadline {
+                        work.call(&call).await
+                    } else {
+                        work.refuse("時間不夠，有一件事還沒做，請再說一次")
+                    };
                     input.push(json!({"type": "function_call_output",
                                       "call_id": call.call_id, "output": output}));
                 }
             }
             Turned::Answer(a) => {
-                if !warned && turn < MAX_TURNS && work.done.is_empty() && claims_a_change(&a) {
+                if !warned && turn < MAX_TURNS && work.shown.is_empty() && claims_a_change(&a) {
                     // Once only: it may be rightly telling about the past.
                     warned = true;
+                    // Not the raw item: its id means nothing to OpenAI,
+                    // which stored nothing.
+                    input.push(json!({"role": "assistant", "content": a.reply}));
                     input.push(json!({"role": "developer", "content":
-                        "你這次沒有呼叫任何工具，所以什麼都還沒做。要做就現在呼叫工具；如果只是在說以前做過的事，重新回答一次並說清楚是之前做的。"}));
+                        "你這次沒有更動任何資料，所以什麼都還沒做。要做就現在呼叫工具；如果只是在說以前做過的事，重新回答一次並說清楚是之前做的。"}));
                     continue;
                 }
                 answer = Some(a);
@@ -258,8 +272,14 @@ struct Work<'a> {
     request: &'a Request<'a>,
     context: &'a ChatContext,
     now: Timestamp,
-    /// Output by tool and arguments: a repeated call is not repeated.
-    done: HashMap<(String, String), String>,
+    /// When `now` was.
+    started: Instant,
+    /// Calls so far.
+    calls: usize,
+    /// Output of the calls that added something, by tool and arguments:
+    /// repeating one would add it twice. Other calls may be repeated, e.g.
+    /// to record brushing again after taking it back.
+    added: HashMap<(String, String), String>,
     /// What the user gets word for word, in order.
     shown: Vec<Message>,
     /// Why the calls did nothing, in case the model doesn't say.
@@ -270,45 +290,71 @@ impl Work<'_> {
     /// Carries out one call; returns what the model is told.
     async fn call(&mut self, call: &Call) -> String {
         let key = (call.name.clone(), call.arguments.clone());
-        if let Some(output) = self.done.get(&key) {
+        if let Some(output) = self.added.get(&key) {
             return format!("（剛才已經執行過，沒有再做一次）{output}");
         }
-        if self.done.len() >= MAX_CALLS {
-            return "這則訊息能做的事已經到上限，請使用者分次說".to_owned();
+        if self.calls >= MAX_CALLS {
+            return self.refuse("一次能做的事已經到上限，剩下的請分次說");
         }
-        let output = match tools::parse_call(&call.name, &call.arguments) {
-            Err(problem) => problem,
-            Ok(action) => match self.may(&action) {
-                Err(problem) => problem,
-                Ok(()) => self.run(call, action).await,
-            },
+        self.calls += 1;
+        let action = match tools::parse_call(&call.name, &call.arguments) {
+            Err(problem) => return problem,
+            Ok(action) => action,
         };
-        self.done.insert(key, output.clone());
+        if let Err(problem) = self.may(&action) {
+            return problem;
+        }
+        let adds = matches!(
+            action,
+            Action::AddMemo { .. } | Action::Reminder(_) | Action::Remember { .. }
+        );
+        let (output, done) = self.run(call, action).await;
+        if adds && done {
+            self.added.insert(key, output.clone());
+        }
         output
     }
 
-    async fn run(&mut self, call: &Call, action: Action) -> String {
+    /// Nothing was done, and the user hears why if the model doesn't say.
+    fn refuse(&mut self, why: &str) -> String {
+        if !self.refused.iter().any(|r| r == why) {
+            self.refused.push(why.to_owned());
+        }
+        format!("沒有執行：{why}")
+    }
+
+    /// What the model is told, and whether the action was carried out.
+    async fn run(&mut self, call: &Call, action: Action) -> (String, bool) {
         let user_id = self.request.user_id;
-        match commands::run(self.state, user_id, action, self.now).await {
+        // "Now" is when the user spoke, so 「刷好了」 just before midnight counts
+        // for that day. Editing a reminder needs the actual time: one that
+        // went out while the model was thinking must not be set again.
+        let now = match action {
+            Action::EditReminder { .. } => {
+                self.now
+                    + jiff::SignedDuration::try_from(self.started.elapsed()).unwrap_or_default()
+            }
+            _ => self.now,
+        };
+        match commands::run(self.state, user_id, action, now).await {
             Ok(Outcome::Show(message)) => {
                 let output = format!("已顯示給使用者：\n{}", message.plain_text());
-                // E.g. the binding hint, once for several changes.
+                // A newer 「今天」 card replaces an older one.
+                if matches!(message, Message::Flex { .. }) {
+                    self.shown.retain(|m| !matches!(m, Message::Flex { .. }));
+                }
                 if !self.shown.contains(&message) {
                     self.shown.push(message);
                 }
-                output
+                (output, true)
             }
-            Ok(Outcome::Data(text)) => text,
-            Ok(Outcome::Refused(why)) => {
-                self.refused.push(why.clone());
-                format!("沒有執行：{why}")
-            }
+            Ok(Outcome::Data(text)) => (text, true),
+            Ok(Outcome::Refused(why)) => (self.refuse(&why), false),
             // Other calls may have succeeded, so this doesn't end the request.
             Err(err) => {
                 tracing::error!(error = format!("{err:#}"), tool = call.name, "tool failed");
-                let why = "有一件事出了問題，沒有完成，請稍後再試".to_owned();
-                self.refused.push(why.clone());
-                format!("沒有執行：{why}")
+                let why = "有一件事出了問題，沒有完成，請稍後再試";
+                (self.refuse(why), false)
             }
         }
     }
@@ -481,6 +527,7 @@ mod tests {
         let food = memos::add(&pool, "買飼料", j).await.unwrap().unwrap();
         let ai = model(vec![
             vec![
+                answer(Some("我來處理"), false),
                 call("complete_brushing", json!({"by": "vicky"})),
                 call("complete_memo", json!({"id": food.id})),
             ],
@@ -508,6 +555,7 @@ mod tests {
         assert_eq!(input[1]["content"], "Jonathan：Vicky 刷好了，飼料也買了");
         // The second turn has the calls and what came of them.
         let second = sent[1]["input"].as_array().unwrap();
+        // The text next to the calls is left out.
         assert_eq!(second[2]["type"], "function_call");
         assert_eq!(second[4]["type"], "function_call_output");
         assert!(
@@ -564,6 +612,66 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn a_call_can_be_repeated_after_taking_it_back(pool: PgPool) {
+        bound(&pool).await;
+        let brush = |by: Value| call("complete_brushing", json!({"by": by}));
+        let ai = model(vec![
+            vec![brush(json!("vicky"))],
+            vec![answer(None, false)],
+            // 「其實是我刷的」: already done, so undo, then try again.
+            vec![brush(Value::Null)],
+            vec![call("undo_brushing", json!({}))],
+            vec![brush(Value::Null)],
+            vec![answer(None, false)],
+        ])
+        .await;
+        let s = state(pool.clone(), Some(&ai));
+        say(&s, "Uj", "Vicky 刷好了").await;
+        say(&s, "Uj", "其實是我刷的").await;
+        let day = jiff::civil::date(2026, 12, 12);
+        let done = chores::day_status(&pool, day).await.unwrap()[0]
+            .done
+            .clone();
+        assert_eq!(done.unwrap().by, "Jonathan");
+    }
+
+    #[sqlx::test]
+    async fn binding_and_a_change_in_one_message(pool: PgPool) {
+        let add = || call("add_memo", json!({"text": "買飼料"}));
+        let ai = model(vec![
+            vec![add(), call("bind_account", json!({"name": "jonathan"}))],
+            vec![add()],
+            vec![answer(None, false)],
+        ])
+        .await;
+        let s = state(pool.clone(), Some(&ai));
+        let reply = say(&s, "Unew", "我是 jonathan，順便記買飼料").await;
+        let memo = &memos::open(&pool).await.unwrap()[0];
+        assert_eq!(
+            reply,
+            format!("已綁定：這個帳號是 Jonathan\n已記下 #{}：買飼料", memo.id),
+            "no leftover binding hint"
+        );
+    }
+
+    #[sqlx::test]
+    async fn a_corrected_mistake_is_not_reported(pool: PgPool) {
+        let j = bound(&pool).await;
+        let m = memos::add(&pool, "買飼料", j).await.unwrap().unwrap();
+        let ai = model(vec![
+            vec![call("complete_memo", json!({"id": 77}))],
+            vec![call("complete_memo", json!({"id": m.id}))],
+            vec![answer(None, false)],
+        ])
+        .await;
+        let s = state(pool, Some(&ai));
+        assert_eq!(
+            say(&s, "Uj", "飼料買好了").await,
+            format!("已完成 #{}：買飼料", m.id)
+        );
+    }
+
+    #[sqlx::test]
     async fn a_claim_without_a_call_is_sent_back_once(pool: PgPool) {
         bound(&pool).await;
         let ai = model(vec![
@@ -576,6 +684,50 @@ mod tests {
         let reply = say(&s, "Uj", "記一下買貓砂").await;
         let memo = &memos::open(&pool).await.unwrap()[0];
         assert_eq!(reply, format!("已記下 #{}：買貓砂", memo.id));
+    }
+
+    #[sqlx::test]
+    async fn looking_something_up_does_not_back_a_claim(pool: PgPool) {
+        bound(&pool).await;
+        let day = json!({"from": "2026-12-12", "to": "2026-12-12"});
+        let ai = model(vec![
+            vec![call("get_chores", day)],
+            vec![answer(Some("已記下買貓砂"), false)],
+            vec![answer(Some("我還沒記，要記嗎？"), true)],
+        ])
+        .await;
+        let s = state(pool, Some(&ai));
+        assert_eq!(say(&s, "Uj", "記一下買貓砂").await, "我還沒記，要記嗎？");
+    }
+
+    #[sqlx::test]
+    async fn calls_are_limited_and_the_rest_is_mentioned(pool: PgPool) {
+        bound(&pool).await;
+        let adds = (0..=MAX_CALLS).map(|i| call("add_memo", json!({"text": format!("第{i}件")})));
+        let ai = model(vec![adds.collect(), vec![answer(None, false)]]).await;
+        let s = state(pool.clone(), Some(&ai));
+        let reply = say(&s, "Uj", "記下這些").await;
+        assert!(reply.ends_with("剩下的請分次說"), "{reply}");
+        assert_eq!(memos::open(&pool).await.unwrap().len(), MAX_CALLS);
+    }
+
+    #[sqlx::test]
+    async fn only_the_latest_card_is_sent(pool: PgPool) {
+        bound(&pool).await;
+        let ai = model(vec![
+            vec![call("show_today", json!({}))],
+            vec![call("complete_brushing", json!({"by": null}))],
+            vec![call("show_today", json!({}))],
+            vec![answer(None, false)],
+        ])
+        .await;
+        let s = state(pool, Some(&ai));
+        let reply = respond(&s, ask("Uj", "我刷好了，今天還有什麼"), now())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.messages.len(), 2, "one card, one text");
+        assert!(reply.messages[0].plain_text().contains("✅ Jonathan"));
     }
 
     #[sqlx::test]
@@ -727,6 +879,8 @@ mod tests {
         };
         assert_eq!(respond(&s, chat(), now()).await.unwrap(), None);
         assert_eq!(respond(&s, chat(), now()).await.unwrap(), None, "AI down");
+        let blank = Request { text: "", ..chat() };
+        assert_eq!(respond(&s, blank, now()).await.unwrap(), None, "no help");
         let kept = conversation::context(&pool, now(), None).await.unwrap();
         assert!(kept.turns.is_empty());
     }

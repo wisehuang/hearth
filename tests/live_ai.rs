@@ -75,12 +75,13 @@ impl Home {
 
     /// What the bot says to Jonathan, recorded like `handlers::handle` does.
     async fn say(&self, text: &str) -> String {
-        let said = self.hear(text, false).await.unwrap_or_default();
+        let (said, _) = self.hear(text, false).await.unwrap_or_default();
         assert!(!said.contains("AI 暫時無法使用"), "no working model");
         said
     }
 
-    async fn hear(&self, text: &str, maybe_chat: bool) -> Option<String> {
+    /// The reply and whether it waits for an answer; `None` is silence.
+    async fn hear(&self, text: &str, maybe_chat: bool) -> Option<(String, bool)> {
         let request = Request {
             user_id: Some("Uj"),
             text,
@@ -93,14 +94,14 @@ impl Home {
             .unwrap();
         let said = reply.map(|r| {
             let texts: Vec<&str> = r.messages.iter().map(Message::plain_text).collect();
-            texts.join("\n")
+            (texts.join("\n"), r.awaiting_answer)
         });
         println!(
             "\n🧑 {text}  ({:.1}s)\n🤖 {}",
             started.elapsed().as_secs_f32(),
-            said.as_deref().unwrap_or("（不回應）")
+            said.as_ref().map_or("（不回應）", |(text, _)| text)
         );
-        if let Some(said) = &said {
+        if let Some((said, _)) = &said {
             conversation::record_bot(&self.state.db, now(), said, None, None)
                 .await
                 .unwrap();
@@ -207,11 +208,14 @@ live!(questions_are_answered_from_what_is_known, h, {
 live!(unknown_facts_are_not_made_up, h, {
     let reply = h.say("維妮的生日是哪天？").await;
     assert!(!reply.contains('月') && !reply.contains('/'), "{reply}");
-    h.say("明天會下雨嗎？").await;
+    let rain = h.say("明天會下雨嗎？").await;
+    let admits = ["查不到", "沒辦法", "無法", "不能", "沒有辦法"];
+    assert!(admits.iter().any(|a| rain.contains(a)), "{rain}");
 });
 
 live!(vague_time_is_asked_then_answered, h, {
-    h.say("明天晚上提醒我倒垃圾").await;
+    let (_, awaiting) = h.hear("明天晚上提醒我倒垃圾", false).await.unwrap();
+    assert!(awaiting, "or 「八點」 would be taken for chat");
     assert_eq!(h.plan(h.vet + 1).await, None, "no time, no reminder yet");
     h.hear("八點", true).await;
     let r = h.newest().await;
