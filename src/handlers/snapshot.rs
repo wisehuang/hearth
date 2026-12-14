@@ -1,6 +1,7 @@
 //! What the AI is told about the household with every request, so that
 //! 「飼料買好了」 can be matched to a memo and 「週六輪到誰」 answered without
-//! asking back.
+//! asking back. Everything the household asked to be remembered is in it
+//! too (one Mem0 page), so 「維妮可以吃雞肉嗎」 is answered without a search.
 
 use anyhow::Result;
 use jiff::{SignedDuration, Timestamp};
@@ -17,6 +18,9 @@ const MAX_ITEMS: usize = 60;
 /// Memos completed this recently can be reopened without their number.
 const RECENTLY_DONE: SignedDuration = SignedDuration::from_hours(48);
 const DEFERRED_WINDOW: SignedDuration = SignedDuration::from_hours(72);
+/// Mem0 is asked before the model's 45 seconds start, while the reply
+/// token is already ageing: past this, the request goes on without them.
+const MEMORY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 pub async fn build(state: &AppState, speaker: &str, now: Timestamp) -> Result<String> {
     let (pool, tz) = (&state.db, &state.tz);
@@ -86,6 +90,38 @@ pub async fn build(state: &AppState, speaker: &str, now: Timestamp) -> Result<St
         section(&mut out, "最近完成的備忘", &done, |m| {
             format!("#{} {}", m.id, m.text)
         });
+    }
+
+    if let Some(memory) = &state.memory {
+        out.push_str("\n記住的事：");
+        match tokio::time::timeout(MEMORY_WAIT, memory.list()).await {
+            Ok(Ok(listing)) => {
+                if listing.memories.is_empty() {
+                    out.push_str("沒有");
+                }
+                out.push('\n');
+                for m in &listing.memories {
+                    out.push_str(&format!("[{}] {}\n", m.short_id(), m.memory));
+                }
+                if listing.total > listing.memories.len() {
+                    out.push_str(&format!(
+                        "…還有 {} 件沒列出，需要時用 search_memory 查\n",
+                        listing.total - listing.memories.len()
+                    ));
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = format!("{err:#}"),
+                    "memory list for snapshot failed"
+                );
+                out.push_str("暫時讀不到，需要時用 search_memory 查\n");
+            }
+            Err(_) => {
+                tracing::warn!("memory list for snapshot timed out");
+                out.push_str("暫時讀不到，需要時用 search_memory 查\n");
+            }
+        }
     }
     Ok(out)
 }

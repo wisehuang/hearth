@@ -195,6 +195,14 @@ live!(weekly_turns, h, {
     assert_eq!(r.persons[0], vicky.unwrap().id);
 });
 
+live!(a_lasting_fact_is_offered_for_memory_and_kept_in_mind, h, {
+    let (said, awaiting) = h.hear("維妮的背心買 M 號剛好", false).await.unwrap();
+    assert!(said.contains("記住"), "{said}");
+    assert!(awaiting);
+    // The snapshot already lists the allergy; no search needed to answer.
+    assert!(h.say("維妮可以吃雞肉嗎？").await.contains("過敏"));
+});
+
 live!(questions_are_answered_from_what_is_known, h, {
     assert!(h.say("下週六輪到誰刷牙？").await.contains("Jonathan"));
     let vet = h.say("維妮什麼時候看醫生？").await;

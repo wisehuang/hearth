@@ -143,7 +143,7 @@ pub fn definitions(members: &[Person]) -> Value {
         ),
         tool(
             "search_memory",
-            "搜尋家人要你記住的事。問到家裡的人、寵物、習慣、物品位置等現況裡沒有的資訊時，先查再回答",
+            "搜尋家人要你記住的事。現況已列出記住的事；只有現況說還有沒列出的、或暫時讀不到時才需要查",
             json!({
                 "query": string
             })
@@ -211,7 +211,7 @@ pub fn definitions(members: &[Person]) -> Value {
         ),
         tool(
             "remember",
-            "長期記住一件事。只在使用者明確要求記住時用",
+            "長期記住一件事。只在使用者明確要求記住，或你問了「要我記住嗎？」而對方同意時用",
             json!({
                 "text": {"type": "string", "description": "完整的一句話，不要用「我」或「明天」這類離開對話就看不懂的說法"}
             })
