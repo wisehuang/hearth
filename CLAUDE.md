@@ -58,7 +58,7 @@ To add a tool, add it to `tools::definitions`, `tools::parse_call` and the `Acti
 - delivers due pushes
 - prunes old `processed_events` and conversation rows
 
-Every push goes through the `scheduled_pushes` table. A row is claimed with a lease, and each row reuses one LINE retry key, so a crash, a duplicate tick or overlapping deploys cannot double-send. Push payloads store person ids; these are resolved to LINE mentions only at send time.
+Every push goes through the `scheduled_pushes` table. A row is claimed with a lease, and each row reuses one LINE retry key, so a crash, a duplicate tick or overlapping deploys cannot double-send. Push payloads store person ids; these are resolved to LINE mentions only at send time. A push is a Flex card with a 完成 postback button, preceded by a textV2 line of mentions when anyone has an account (Flex cannot mention; LINE bills per request, so the extra message is free). The button is `a=done&i=<chore instance>` for overdue chores (`payload.chore_instance`) and `a=rdone&p=<push id>` otherwise, recorded in `scheduled_pushes.done_at/done_by`.
 
 **Push budget** (`domain::quota`). The LINE free plan allows 200 messages a month, and a group push costs one message per member. Replies are free. Reminder pushes are capped at 30 a month. Recurring reminders are deliberately excluded from that cap and are bounded only by the 200-message limit. For this reason the bot has no proactive daily summary: users ask for 「今天」 instead.
 

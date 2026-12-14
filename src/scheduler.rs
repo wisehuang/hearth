@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use jiff::{SignedDuration, Timestamp};
 use jiff_sqlx::ToSqlx;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
@@ -38,12 +39,19 @@ pub struct Payload {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub persons: Vec<i64>,
+    /// Overdue-chore reminders: its 完成 button completes this instance,
+    /// like the one in 「今天」.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chore_instance: Option<i64>,
 }
 
 impl Payload {
-    /// The message to push, and the same as plain text with names (what the
-    /// conversation context records).
-    async fn render(&self, pool: &sqlx::PgPool) -> Result<(Message, String)> {
+    /// What to push for row `push_id`, and the same as plain text with
+    /// names (what the conversation context records): a card with the text
+    /// and a 完成 button, after a line of @-mentions when someone to notify
+    /// has an account (Flex can't mention). One push either way, and LINE
+    /// bills per push, not per message in it.
+    async fn render(&self, pool: &sqlx::PgPool, push_id: i64) -> Result<(Vec<Message>, String)> {
         let rows = sqlx::query!(
             "SELECT id, display_name, primary_line_user_id FROM persons WHERE id = ANY($1)",
             &self.persons
@@ -57,12 +65,65 @@ impl Payload {
             .filter_map(|id| rows.iter().find(|r| r.id == *id))
             .map(|r| (r.primary_line_user_id.as_deref(), r.display_name.as_str()))
             .collect();
-        let plain = to
+        let plain: String = to
             .iter()
             .map(|(_, name)| format!("@{name} "))
             .chain([self.text.clone()])
             .collect();
-        Ok((Message::addressed(&to, &self.text), plain))
+        let data = match self.chore_instance {
+            Some(i) => format!("a=done&i={i}"),
+            None => format!("a=rdone&p={push_id}"),
+        };
+        let mut messages = Vec::new();
+        if to.iter().any(|(uid, _)| uid.is_some()) {
+            messages.push(trim_end(Message::addressed(&to, "")));
+        }
+        let names: Vec<String> = to.iter().map(|(_, name)| format!("@{name}")).collect();
+        messages.push(card(&self.text, &names.join(" "), &plain, &data));
+        Ok((messages, plain))
+    }
+}
+
+/// `m` without the trailing space [`Message::addressed`] leaves before an
+/// empty text.
+fn trim_end(m: Message) -> Message {
+    match m {
+        Message::TextV2 { text, substitution } => Message::TextV2 {
+            text: text.trim_end().to_owned(),
+            substitution,
+        },
+        other => other,
+    }
+}
+
+/// LINE's limit on a Flex message's altText, in characters.
+const ALT_TEXT_MAX: usize = 1500;
+
+/// A reminder as a Flex bubble with a 完成 (postback `data`) button; `to`
+/// names who it is for (may be empty), `plain` is the altText.
+fn card(text: &str, to: &str, plain: &str, data: &str) -> Message {
+    let mut alt: String = plain.chars().take(ALT_TEXT_MAX).collect();
+    if alt.chars().count() < plain.chars().count() {
+        alt.pop();
+        alt.push('…');
+    }
+    let mut body = vec![
+        json!({"type": "text", "text": "⏰ 提醒", "size": "sm", "color": "#888888"}),
+        json!({"type": "text", "text": text, "wrap": true, "weight": "bold"}),
+    ];
+    if !to.is_empty() {
+        body.push(
+            json!({"type": "text", "text": to, "wrap": true, "size": "sm", "color": "#888888"}),
+        );
+    }
+    Message::Flex {
+        alt_text: alt,
+        contents: json!({"type": "bubble",
+        "body": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": body},
+        "footer": {"type": "box", "layout": "vertical", "contents": [
+            {"type": "button", "style": "primary", "height": "sm",
+             "action": {"type": "postback", "label": "完成", "data": data}}
+        ]}}),
     }
 }
 
@@ -132,6 +193,7 @@ async fn enqueue_chore_reminders(
                 due_time.strftime("%H:%M")
             ),
             persons: row.assignee_person_id.into_iter().collect(),
+            chore_instance: Some(row.id),
         };
         let mut tx = state.db.begin().await?;
         let claimed = sqlx::query!(
@@ -225,8 +287,8 @@ async fn deliver_due(state: &AppState, now: Timestamp) -> Result<()> {
             continue;
         }
 
-        let (message, plain) = payload.render(pool).await?;
-        match state.line.push(group_id, &[message], row.retry_key).await {
+        let (messages, plain) = payload.render(pool, row.id).await?;
+        match state.line.push(group_id, &messages, row.retry_key).await {
             Ok(ids) => {
                 if record_sent(pool, row.id, &row.kind, recipients, now).await? {
                     tracing::info!(id = row.id, kind = %row.kind, recipients, "push sent");
@@ -236,7 +298,8 @@ async fn deliver_due(state: &AppState, now: Timestamp) -> Result<()> {
                         pool,
                         now,
                         &plain,
-                        ids.first().map(String::as_str),
+                        // The card: what a reply would quote.
+                        ids.last().map(String::as_str),
                         None,
                     )
                     .await
@@ -397,7 +460,11 @@ mod tests {
         assert_eq!(sent.len(), 1, "sent exactly once");
         assert_eq!(
             body(&sent[0]),
-            json!({"to": "C1", "messages": [{"type": "text", "text": "記得帶維妮去看醫生"}]})
+            json!({"to": "C1", "messages": [card("記得帶維妮去看醫生", "", "記得帶維妮去看醫生", "a=rdone&p=1")]})
+        );
+        assert_eq!(
+            body(&sent[0])["messages"][0]["contents"]["footer"]["contents"][0]["action"],
+            json!({"type": "postback", "label": "完成", "data": "a=rdone&p=1"})
         );
         assert!(sent[0].headers.get("x-line-retry-key").is_some());
 
@@ -533,10 +600,8 @@ mod tests {
         tick(&s, ts("2026-12-13T00:00:40Z")).await.unwrap();
         let sent = pushes(&server).await;
         assert_eq!(sent.len(), 1, "once on day 1");
-        assert_eq!(
-            body(&sent[0])["messages"][0],
-            json!({"type": "text", "text": "吃藥"})
-        );
+        assert_eq!(body(&sent[0])["messages"][0]["altText"], "吃藥");
+        assert_eq!(body(&sent[0])["messages"].as_array().unwrap().len(), 1);
         tick(&s, ts("2026-12-14T00:01:00Z")).await.unwrap();
         assert_eq!(pushes(&server).await.len(), 2, "once on day 2");
         let daily_logged = sqlx::query_scalar!(
@@ -594,19 +659,29 @@ mod tests {
         tick(&s, ts("2026-12-12T13:00:00Z")).await.unwrap();
         identity::bind(&pool, "Uj", "jonathan").await.unwrap();
         tick(&s, ts("2026-12-13T13:00:00Z")).await.unwrap();
+        // The mentions, then the card.
         let sent: Vec<_> = pushes(&server)
             .await
             .iter()
-            .map(|r| body(r)["messages"][0].clone())
+            .map(|r| {
+                let m = body(r)["messages"].clone();
+                (m[0].clone(), m[1]["altText"].as_str().unwrap().to_owned())
+            })
             .collect();
-        let mention = |uid: &str, text: &str| {
-            json!({"type": "textV2", "text": format!("{{p0}} {text}"),
+        let mention = |uid: &str| {
+            json!({"type": "textV2", "text": "{p0}",
                    "substitution": {"p0": {"type": "mention", "mentionee": {"type": "user", "userId": uid}}}})
         };
         assert_eq!(sent.len(), 3);
-        assert_eq!(sent[0], mention("Uv", "刷牙"));
-        assert!(sent[1..].contains(&mention("Uj", "刷牙")), "{sent:?}");
-        assert!(sent[1..].contains(&mention("Uj", "倒垃圾")), "{sent:?}");
+        assert_eq!(sent[0], (mention("Uv"), "@Vicky 刷牙".to_owned()));
+        assert!(
+            sent[1..].contains(&(mention("Uj"), "@Jonathan 刷牙".to_owned())),
+            "{sent:?}"
+        );
+        assert!(
+            sent[1..].contains(&(mention("Uj"), "@Jonathan 倒垃圾".to_owned())),
+            "{sent:?}"
+        );
 
         let recorded = sqlx::query_scalar!(
             "SELECT text FROM conversation WHERE role = 'assistant' ORDER BY id LIMIT 1"
@@ -632,14 +707,78 @@ mod tests {
         tick(&s, ts("2026-12-12T13:50:00Z")).await.unwrap();
         let sent = pushes(&server).await;
         assert_eq!(sent.len(), 1, "reminded once");
+        let messages = &body(&sent[0])["messages"];
         assert_eq!(
-            body(&sent[0])["messages"][0],
+            messages[0],
             json!({
                 "type": "textV2",
-                "text": "{p0} 提醒：維妮刷牙（21:30）還沒完成",
+                "text": "{p0}",
                 "substitution": {"p0": {"type": "mention", "mentionee": {"type": "user", "userId": "Uv"}}}
             })
         );
+        assert_eq!(
+            messages[1]["altText"],
+            "@Vicky 提醒：維妮刷牙（21:30）還沒完成"
+        );
+        // Its button completes the chore, like the one in 「今天」.
+        let data = messages[1]["contents"]["footer"]["contents"][0]["action"]["data"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(data.starts_with("a=done&i="), "{data}");
+        let tapped =
+            crate::handlers::commands::postback(&s, Some("Uv"), &data, ts("2026-12-12T13:51:00Z"))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(tapped, "維妮刷牙 已由 Vicky 在 21:51 完成");
+    }
+
+    #[sqlx::test]
+    async fn a_pushed_reminder_is_done_by_whoever_taps_first(pool: PgPool) {
+        use crate::handlers::commands::postback;
+        identity::bind(&pool, "Uv", "vicky").await.unwrap();
+        identity::bind(&pool, "Uj", "jonathan").await.unwrap();
+        let server = line(200).await;
+        let s = state(pool.clone(), &server, Some("C1"));
+        let at = ts("2026-12-18T10:05:00Z");
+        assert_eq!(
+            postback(&s, Some("Uv"), "a=rdone&p=1", at)
+                .await
+                .unwrap()
+                .unwrap(),
+            "找不到這個提醒",
+            "not sent yet"
+        );
+        tick(&s, ts("2026-12-18T10:00:30Z")).await.unwrap();
+        assert_eq!(
+            postback(&s, Some("Uv"), "a=rdone&p=1", at)
+                .await
+                .unwrap()
+                .unwrap(),
+            "✅ Vicky 完成了：記得帶維妮去看醫生"
+        );
+        assert_eq!(
+            postback(
+                &s,
+                Some("Uj"),
+                "a=rdone&p=1",
+                at + SignedDuration::from_mins(1)
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+            "記得帶維妮去看醫生 已由 Vicky 在 18:05 完成"
+        );
+        assert!(
+            postback(&s, Some("U9"), "a=rdone&p=1", at)
+                .await
+                .unwrap()
+                .unwrap()
+                .contains("我是"),
+            "unbound: told to bind"
+        );
+        assert_eq!(postback(&s, Some("Uv"), "a=rdone", at).await.unwrap(), None);
     }
 
     #[sqlx::test]
@@ -649,9 +788,16 @@ mod tests {
         // Dec 13 is Jonathan's day; nobody is bound, so his name is used.
         tick(&s, ts("2026-12-13T13:45:00Z")).await.unwrap();
         let sent = pushes(&server).await;
+        // Nobody to mention: only the card, which names him.
+        let messages = body(&sent[0])["messages"].clone();
+        assert_eq!(messages.as_array().unwrap().len(), 1);
         assert_eq!(
-            body(&sent[0])["messages"][0],
-            json!({"type": "text", "text": "Jonathan 提醒：維妮刷牙（21:30）還沒完成"})
+            messages[0]["altText"],
+            "@Jonathan 提醒：維妮刷牙（21:30）還沒完成"
+        );
+        assert_eq!(
+            messages[0]["contents"]["body"]["contents"][2]["text"],
+            "@Jonathan"
         );
 
         // Dec 14: done before the deadline, no reminder.

@@ -148,9 +148,10 @@ pub async fn bind_prompt_once(state: &AppState, user_id: Option<&str>) -> Option
         .map(Message::text)
 }
 
-/// A tap on a 「今天」 完成 button: `data` is `a=done&i=<chore instance id>`.
-/// Anything else is not ours and gets no reply. Like brushed, it records
-/// who did it, so the account must be bound.
+/// A tap on a 完成 button. `a=done&i=<chore instance id>` comes from 「今天」
+/// and overdue-chore pushes, `a=rdone&p=<push id>` from a pushed reminder.
+/// Anything else is not ours and gets no reply. Both record who did it, so
+/// the account must be bound.
 pub async fn postback(
     state: &AppState,
     user_id: Option<&str>,
@@ -159,22 +160,44 @@ pub async fn postback(
 ) -> Result<Option<String>> {
     let mut action = None;
     let mut instance_id = None;
+    let mut push_id = None;
     for pair in data.split('&') {
         match pair.split_once('=') {
             Some(("a", v)) => action = Some(v),
             Some(("i", v)) => instance_id = v.parse::<i64>().ok(),
+            Some(("p", v)) => push_id = v.parse::<i64>().ok(),
             _ => {}
         }
     }
-    let (Some("done"), Some(instance_id)) = (action, instance_id) else {
-        tracing::warn!(data, "unknown postback data");
-        return Ok(None);
+    let target = match (action, instance_id, push_id) {
+        (Some("done"), Some(id), _) => Tap::Chore(id),
+        (Some("rdone"), _, Some(id)) => Tap::Reminder(id),
+        _ => {
+            tracing::warn!(data, "unknown postback data");
+            return Ok(None);
+        }
     };
     let Some(uid) = user_id else {
         return Ok(Some(NO_USER_ID.to_owned()));
     };
     let Some(p) = identity::person_for(&state.db, uid).await? else {
         return Ok(Some(bind_hint(state).await?));
+    };
+    let instance_id = match target {
+        Tap::Chore(id) => id,
+        Tap::Reminder(id) => {
+            return Ok(Some(
+                match reminders::complete_push(&state.db, id, p.id, now).await? {
+                    reminders::DoneOutcome::Done { text } => {
+                        format!("✅ {} 完成了：{text}", p.display_name)
+                    }
+                    reminders::DoneOutcome::AlreadyDone { text, by, at } => {
+                        format!("{text} 已由 {by} 在 {} 完成", hhmm(at, &state.tz))
+                    }
+                    reminders::DoneOutcome::NotFound => "找不到這個提醒".to_owned(),
+                },
+            ));
+        }
     };
     let today = local_date(now, &state.tz);
     let outcome = chores::complete_instance(&state.db, instance_id, today, p.id, now).await?;
@@ -190,6 +213,11 @@ pub async fn postback(
         ),
         chores::CompleteOutcome::NotFound => "找不到這個項目".to_owned(),
     }))
+}
+
+enum Tap {
+    Chore(i64),
+    Reminder(i64),
 }
 
 pub(crate) async fn bind_hint(state: &AppState) -> Result<String> {
