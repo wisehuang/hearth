@@ -34,6 +34,7 @@ async fn main() -> Result<()> {
         pairing_mode = config.allowed_group_id.is_none(),
         ai_enabled = config.openai_api_key.is_some(),
         ai_model = %config.openai_model,
+        ai_effort = %config.openai_reasoning_effort,
         memory_enabled = config.mem0_api_key.is_some(),
         "starting hearth"
     );
@@ -54,9 +55,10 @@ async fn main() -> Result<()> {
         allowed_group_id: config.allowed_group_id,
         db,
         line: hearth::line::client::LineClient::new(config.channel_access_token),
-        ai: config
-            .openai_api_key
-            .map(|key| hearth::ai::AiClient::new(key, config.openai_model.clone())),
+        ai: config.openai_api_key.map(|key| {
+            hearth::ai::AiClient::new(key, config.openai_model.clone())
+                .with_effort(config.openai_reasoning_effort.clone())
+        }),
         memory: config
             .mem0_api_key
             .map(|key| hearth::memory::MemoryClient::new(key, config.mem0_base_url)),

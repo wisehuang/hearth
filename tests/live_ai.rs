@@ -56,13 +56,15 @@ impl Home {
         }
         let model = std::env::var("OPENAI_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into());
         let key = std::env::var("OPENAI_API_KEY").expect("OPENAI_API_KEY");
+        let effort = std::env::var("OPENAI_REASONING_EFFORT")
+            .unwrap_or_else(|_| hearth::ai::DEFAULT_EFFORT.into());
         Home {
             state: AppState {
                 channel_secret: "s".into(),
                 allowed_group_id: Some("C1".into()),
                 db: pool,
                 line: LineClient::with_base_url("t".into(), "http://127.0.0.1:1".into()),
-                ai: Some(AiClient::new(key, model)),
+                ai: Some(AiClient::new(key, model).with_effort(effort)),
                 memory: Some(MemoryClient::new("m".into(), Some(mem0.uri()))),
                 tz,
                 tasks: Default::default(),

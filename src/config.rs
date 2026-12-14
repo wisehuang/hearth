@@ -14,6 +14,8 @@ pub struct Config {
     /// Natural-language input is disabled without it.
     pub openai_api_key: Option<String>,
     pub openai_model: String,
+    /// `OPENAI_REASONING_EFFORT`, one of [`crate::ai::EFFORTS`].
+    pub openai_reasoning_effort: String,
     /// Long-term memory (Mem0) is disabled without it.
     pub mem0_api_key: Option<String>,
     /// Defaults to the Mem0 Platform (https://api.mem0.ai).
@@ -57,6 +59,19 @@ impl Config {
         let openai_api_key = get("OPENAI_API_KEY");
         let openai_model =
             get("OPENAI_MODEL").unwrap_or_else(|| crate::ai::DEFAULT_MODEL.to_owned());
+        let openai_reasoning_effort = match get("OPENAI_REASONING_EFFORT") {
+            Some(v) => {
+                let v = v.to_ascii_lowercase();
+                if !crate::ai::EFFORTS.contains(&v.as_str()) {
+                    bail!(
+                        "OPENAI_REASONING_EFFORT must be one of {:?}, got {v:?}",
+                        crate::ai::EFFORTS
+                    );
+                }
+                v
+            }
+            None => crate::ai::DEFAULT_EFFORT.to_owned(),
+        };
         let mem0_api_key = get("MEM0_API_KEY");
         let mem0_base_url = get("MEM0_BASE_URL");
         let database_url = get("DATABASE_URL").context("DATABASE_URL is required")?;
@@ -102,6 +117,7 @@ impl Config {
             database_url,
             openai_api_key,
             openai_model,
+            openai_reasoning_effort,
             mem0_api_key,
             mem0_base_url,
             account_overrides,
@@ -201,6 +217,14 @@ mod tests {
         let c = parse(&[("OPENAI_API_KEY", "sk-x"), ("OPENAI_MODEL", "gpt-6.2-sol")]).unwrap();
         assert_eq!(c.openai_api_key.as_deref(), Some("sk-x"));
         assert_eq!(c.openai_model, "gpt-6.2-sol");
+    }
+
+    #[test]
+    fn reasoning_effort_defaults_to_medium() {
+        assert_eq!(parse(&[]).unwrap().openai_reasoning_effort, "medium");
+        let c = parse(&[("OPENAI_REASONING_EFFORT", " High ")]).unwrap();
+        assert_eq!(c.openai_reasoning_effort, "high");
+        assert!(parse(&[("OPENAI_REASONING_EFFORT", "turbo")]).is_err());
     }
 
     #[test]

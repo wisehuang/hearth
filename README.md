@@ -58,6 +58,7 @@ hearth 我是 vicky
 | `TZ_NAME` | 否 | 預設 `Asia/Taipei`，所有「今天」與到期時間都以此時區計算 |
 | `OPENAI_API_KEY` | 否 | 未設定則關閉自然語言輸入（只剩「完成」按鈕可用） |
 | `OPENAI_MODEL` | 否 | 預設 `gpt-6-luna` |
+| `OPENAI_REASONING_EFFORT` | 否 | 推理強度：`none`、`minimal`、`low`、`medium`、`high`、`xhigh`，預設 `medium`。越高越慢，所有模型回合共用 45 秒上限 |
 | `MEM0_API_KEY` | 否 | 未設定則關閉記憶功能 |
 | `MEM0_BASE_URL` | 否 | 預設 `https://api.mem0.ai` |
 | `ACCOUNT_MAP_OVERRIDE` | 否 | JSON，`{"U...": "<person slug>"}`；改綁帳號的唯一方式 |
