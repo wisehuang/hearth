@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, name, rotation, rota_start_date, rota_start_person_id\n         FROM chores ORDER BY due_local_time, key",
+  "query": "SELECT id, name, due_local_time, remind_if_undone, rotation FROM chores\n         WHERE archived_at IS NULL ORDER BY due_local_time, id",
   "describe": {
     "columns": [
       {
@@ -27,34 +27,34 @@
       },
       {
         "ordinal": 2,
+        "name": "due_local_time",
+        "type_info": "Time",
+        "origin": {
+          "Table": {
+            "table": "chores",
+            "name": "due_local_time"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "remind_if_undone",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "chores",
+            "name": "remind_if_undone"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
         "name": "rotation",
         "type_info": "Text",
         "origin": {
           "Table": {
             "table": "chores",
             "name": "rotation"
-          }
-        }
-      },
-      {
-        "ordinal": 3,
-        "name": "rota_start_date",
-        "type_info": "Date",
-        "origin": {
-          "Table": {
-            "table": "chores",
-            "name": "rota_start_date"
-          }
-        }
-      },
-      {
-        "ordinal": 4,
-        "name": "rota_start_person_id",
-        "type_info": "Int8",
-        "origin": {
-          "Table": {
-            "table": "chores",
-            "name": "rota_start_person_id"
           }
         }
       }
@@ -66,9 +66,9 @@
       false,
       false,
       false,
-      true,
-      true
+      false,
+      false
     ]
   },
-  "hash": "5a4efe8b411e10913a5ceaf1178bb4e6653ec91ce8f6e09e2d731c19e04d2dfa"
+  "hash": "3b3f54bffae6f219f489ceda63824a3b6fe2942bf7f9c9a08e65ca0c7e3503e3"
 }

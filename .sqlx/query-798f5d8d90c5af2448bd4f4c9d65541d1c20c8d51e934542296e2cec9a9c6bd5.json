@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE chore_instances SET assignee_person_id = $3\n             WHERE chore_id = $1 AND date = $2 AND done_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Date",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "798f5d8d90c5af2448bd4f4c9d65541d1c20c8d51e934542296e2cec9a9c6bd5"
+}

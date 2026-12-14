@@ -40,8 +40,10 @@ const CUT_SHORT: &str = "（AI 中途斷線，其他部分請再說一次）";
 const UNCLEAR: &str = "我不太確定你要我做什麼，可以說清楚一點嗎？";
 
 /// How our reports of a change begin; see [`claims_a_change`].
-const REPORTS: [&str; 12] = [
+const REPORTS: [&str; 14] = [
     "已記下",
+    "已新增",
+    "已刪除",
     "已修改",
     "已完成",
     "已改回",
@@ -64,7 +66,7 @@ const INSTRUCTIONS: &str = "\
 - 使用者要做的每一件事都要處理；一句話有好幾件就呼叫好幾個工具。
 - 用現況找出編號，不要叫使用者報編號。「飼料買好了」就是完成那筆買飼料的備忘；只有一筆合理對得上就直接做，對到好幾筆或對不上才問。
 - 只有說話者要你做事時才更動資料。問問題、閒聊、描述計畫都不算。
-- 有明確日期或時間點、需要提醒的事用提醒；沒有時間的待辦用備忘；要長期記得的事實，只有明說「記住」，或你問過「要我記住嗎？」而對方同意，才記。
+- 每天要做、要記錄誰做了的家務（刷牙、洗碗、倒垃圾），新增、修改、刪除都用家務工具，完成時用現況「家務」裡的編號記錄；有明確日期或時間點、需要提醒的事用提醒；沒有時間的待辦用備忘；要長期記得的事實，只有明說「記住」，或你問過「要我記住嗎？」而對方同意，才記。
 - 時間不明確（只說「晚上」、沒說幾點）就問，不要自己猜。「半小時後」「下週三」可以從現在時間算出來。只有一種合理解讀時不用問。
 - 要改提醒就修改原本那筆，不要另外新增。
 - 工具說沒做成時，能自己修正就修正，否則告訴使用者原因。
@@ -319,7 +321,10 @@ impl Work<'_> {
         }
         let adds = matches!(
             action,
-            Action::AddMemo { .. } | Action::Reminder(_) | Action::Remember { .. }
+            Action::AddMemo { .. }
+                | Action::Reminder(_)
+                | Action::Remember { .. }
+                | Action::AddChore(_)
         );
         let (output, done) = self.run(call, action).await;
         if adds && done {
@@ -541,7 +546,7 @@ mod tests {
         let ai = model(vec![
             vec![
                 answer(Some("我來處理"), false),
-                call("complete_brushing", json!({"by": "vicky"})),
+                call("complete_chore", json!({"id": 3, "by": "vicky"})),
                 call("complete_memo", json!({"id": food.id})),
             ],
             vec![answer(None, false)],
@@ -627,13 +632,13 @@ mod tests {
     #[sqlx::test]
     async fn a_call_can_be_repeated_after_taking_it_back(pool: PgPool) {
         bound(&pool).await;
-        let brush = |by: Value| call("complete_brushing", json!({"by": by}));
+        let brush = |by: Value| call("complete_chore", json!({"id": 3, "by": by}));
         let ai = model(vec![
             vec![brush(json!("vicky"))],
             vec![answer(None, false)],
             // 「其實是我刷的」: already done, so undo, then try again.
             vec![brush(Value::Null)],
-            vec![call("undo_brushing", json!({}))],
+            vec![call("undo_chore", json!({"id": 3}))],
             vec![brush(Value::Null)],
             vec![answer(None, false)],
         ])
@@ -729,7 +734,7 @@ mod tests {
         bound(&pool).await;
         let ai = model(vec![
             vec![call("show_today", json!({}))],
-            vec![call("complete_brushing", json!({"by": null}))],
+            vec![call("complete_chore", json!({"id": 3, "by": null}))],
             vec![call("show_today", json!({}))],
             vec![answer(None, false)],
         ])

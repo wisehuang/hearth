@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE chores SET key = 'chore_' || id WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "13b6ebab17e7b2b1f42a863e44518d6fe74a18ad04ebddc34b3df2401a6e5768"
+}

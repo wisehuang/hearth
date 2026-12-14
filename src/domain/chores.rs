@@ -28,6 +28,7 @@ pub fn rota_assignee(rota: &[i64], start_date: Date, start_person: i64, date: Da
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChoreStatus {
     pub instance_id: i64,
+    pub chore_id: i64,
     pub key: String,
     pub name: String,
     pub date: Date,
@@ -46,6 +47,7 @@ pub struct Done {
 /// One chore on one date, as [`between`] reports it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DayChore {
+    pub chore_id: i64,
     pub date: Date,
     pub name: String,
     pub assignee: Option<String>,
@@ -68,10 +70,12 @@ pub async fn ensure_day(pool: &PgPool, date: Date) -> Result<()> {
     let rota = sqlx::query_scalar!("SELECT id FROM persons ORDER BY rota_order")
         .fetch_all(pool)
         .await?;
-    let chores =
-        sqlx::query!("SELECT id, key, rotation, rota_start_date, rota_start_person_id FROM chores")
-            .fetch_all(pool)
-            .await?;
+    let chores = sqlx::query!(
+        "SELECT id, key, rotation, rota_start_date, rota_start_person_id
+             FROM chores WHERE archived_at IS NULL"
+    )
+    .fetch_all(pool)
+    .await?;
 
     for chore in chores {
         let assignee = if chore.rotation == "alternate_daily" {
@@ -108,14 +112,16 @@ pub async fn day_status(pool: &PgPool, date: Date) -> Result<Vec<ChoreStatus>> {
 /// Every chore on each date `from..=to`, oldest first, with who is (or was)
 /// on duty and who did it. Read-only: dates without instances get their
 /// rota assignee computed, so looking ahead never freezes a future rota.
+/// A removed chore appears only on the dates it has an instance.
 pub async fn between(pool: &PgPool, from: Date, to: Date) -> Result<Vec<DayChore>> {
     let persons = sqlx::query!("SELECT id, display_name FROM persons ORDER BY rota_order")
         .fetch_all(pool)
         .await?;
     let rota: Vec<i64> = persons.iter().map(|p| p.id).collect();
     let chores = sqlx::query!(
-        "SELECT id, name, rotation, rota_start_date, rota_start_person_id
-         FROM chores ORDER BY due_local_time, key"
+        r#"SELECT id, name, rotation, rota_start_date, rota_start_person_id,
+                  archived_at IS NOT NULL AS "archived!"
+           FROM chores ORDER BY due_local_time, id"#
     )
     .fetch_all(pool)
     .await?;
@@ -147,6 +153,8 @@ pub async fn between(pool: &PgPool, from: Date, to: Date) -> Result<Vec<DayChore
                         at: at.to_jiff(),
                     }),
                 ),
+                // A removed chore keeps its history, and nothing more.
+                None if c.archived => continue,
                 None => {
                     let on_duty = match (
                         c.rotation.as_str(),
@@ -165,6 +173,7 @@ pub async fn between(pool: &PgPool, from: Date, to: Date) -> Result<Vec<DayChore
                 }
             };
             out.push(DayChore {
+                chore_id: c.id,
                 date,
                 name: c.name.clone(),
                 assignee,
@@ -176,13 +185,208 @@ pub async fn between(pool: &PgPool, from: Date, to: Date) -> Result<Vec<DayChore
     Ok(out)
 }
 
-/// Takes back `date`'s completion of chore `key`. `false` if it was not done.
-pub async fn undo_by_key(pool: &PgPool, date: Date, key: &str) -> Result<bool> {
+/// A chore as it is set up (not one day of it).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chore {
+    pub id: i64,
+    pub name: String,
+    pub due: Time,
+    /// Pushed 15 minutes past due if still open.
+    pub remind_if_undone: bool,
+    /// Members take turns daily, in rota order; otherwise anyone does it.
+    pub rotates: bool,
+}
+
+/// A chore to add. With `first`, members take turns from that person on
+/// `today`; without, anyone does it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewChore {
+    pub name: String,
+    pub due: Time,
+    pub remind_if_undone: bool,
+    pub first: Option<i64>,
+}
+
+/// What to change about a chore; `None` leaves it as it is.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChoreChange {
+    pub name: Option<String>,
+    pub due: Option<Time>,
+    pub remind_if_undone: Option<bool>,
+    /// `Some(Some(p))`: take turns with `p` on duty today (today's open
+    /// instance is reassigned too). `Some(None)`: anyone does it from now.
+    pub rota: Option<Option<i64>>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ChoreOutcome {
+    Done(Chore),
+    /// Another active chore already has this name.
+    NameTaken,
+    NotFound,
+}
+
+/// Active chores, by due time.
+pub async fn active(pool: &PgPool) -> Result<Vec<Chore>> {
+    let rows = sqlx::query!(
+        "SELECT id, name, due_local_time, remind_if_undone, rotation FROM chores
+         WHERE archived_at IS NULL ORDER BY due_local_time, id"
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| Chore {
+            id: r.id,
+            name: r.name,
+            due: r.due_local_time.to_jiff(),
+            remind_if_undone: r.remind_if_undone,
+            rotates: r.rotation == "alternate_daily",
+        })
+        .collect())
+}
+
+/// One active chore.
+pub async fn find(pool: &PgPool, id: i64) -> Result<Option<Chore>> {
+    Ok(active(pool).await?.into_iter().find(|c| c.id == id))
+}
+
+fn rotation(first: Option<i64>) -> &'static str {
+    if first.is_some() {
+        "alternate_daily"
+    } else {
+        "none"
+    }
+}
+
+/// Adds a chore; today's instance is created at once, so it shows in
+/// 「今天」 right away.
+pub async fn add(pool: &PgPool, new: &NewChore, today: Date) -> Result<ChoreOutcome> {
+    let mut tx = pool.begin().await?;
+    // `key` is only for code that names a chore; ours get one from the id.
+    let id = sqlx::query_scalar!(
+        "INSERT INTO chores (key, name, due_local_time, remind_if_undone, rotation,
+                             rota_start_date, rota_start_person_id)
+         VALUES (gen_random_uuid()::text, $1, $2, $3, $4, $5, $6)
+         ON CONFLICT (name) WHERE archived_at IS NULL DO NOTHING
+         RETURNING id",
+        new.name,
+        new.due.to_sqlx(),
+        new.remind_if_undone,
+        rotation(new.first),
+        new.first.map(|_| today.to_sqlx()) as Option<jiff_sqlx::Date>,
+        new.first
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(id) = id else {
+        return Ok(ChoreOutcome::NameTaken);
+    };
+    sqlx::query!("UPDATE chores SET key = 'chore_' || id WHERE id = $1", id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    ensure_day(pool, today).await?;
+    Ok(match find(pool, id).await? {
+        Some(c) => ChoreOutcome::Done(c),
+        None => ChoreOutcome::NotFound,
+    })
+}
+
+/// Changes an active chore. Done days keep who was on duty.
+pub async fn edit(
+    pool: &PgPool,
+    id: i64,
+    change: &ChoreChange,
+    today: Date,
+) -> Result<ChoreOutcome> {
+    ensure_day(pool, today).await?;
+    let mut tx = pool.begin().await?;
+    let (rota_set, first) = match change.rota {
+        None => (false, None),
+        Some(first) => (true, first),
+    };
+    let updated = sqlx::query!(
+        "UPDATE chores SET
+             name = COALESCE($2, name),
+             due_local_time = COALESCE($3, due_local_time),
+             remind_if_undone = COALESCE($4, remind_if_undone),
+             rotation = CASE WHEN $5 THEN $6 ELSE rotation END,
+             rota_start_date = CASE WHEN $5 THEN $7 ELSE rota_start_date END,
+             rota_start_person_id = CASE WHEN $5 THEN $8 ELSE rota_start_person_id END
+         WHERE id = $1 AND archived_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM chores o
+                           WHERE o.name = $2 AND o.id <> $1 AND o.archived_at IS NULL)",
+        id,
+        change.name,
+        change.due.map(ToSqlx::to_sqlx) as Option<jiff_sqlx::Time>,
+        change.remind_if_undone,
+        rota_set,
+        rotation(first),
+        first.map(|_| today.to_sqlx()) as Option<jiff_sqlx::Date>,
+        first
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        drop(tx);
+        return Ok(match find(pool, id).await? {
+            Some(_) => ChoreOutcome::NameTaken,
+            None => ChoreOutcome::NotFound,
+        });
+    }
+    if rota_set {
+        sqlx::query!(
+            "UPDATE chore_instances SET assignee_person_id = $3
+             WHERE chore_id = $1 AND date = $2 AND done_at IS NULL",
+            id,
+            today.to_sqlx(),
+            first
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(match find(pool, id).await? {
+        Some(c) => ChoreOutcome::Done(c),
+        None => ChoreOutcome::NotFound,
+    })
+}
+
+/// Removes a chore from today on. Days already done stay in its history;
+/// today's open instance goes, so it is neither shown nor reminded.
+pub async fn archive(pool: &PgPool, id: i64, today: Date, now: Timestamp) -> Result<Option<Chore>> {
+    let Some(chore) = find(pool, id).await? else {
+        return Ok(None);
+    };
+    let mut tx = pool.begin().await?;
+    let archived = sqlx::query!(
+        "UPDATE chores SET archived_at = $2 WHERE id = $1 AND archived_at IS NULL",
+        id,
+        now.to_sqlx()
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    sqlx::query!(
+        "DELETE FROM chore_instances WHERE chore_id = $1 AND date >= $2 AND done_at IS NULL",
+        id,
+        today.to_sqlx()
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((archived == 1).then_some(chore))
+}
+
+/// Takes back `date`'s completion of chore `chore_id`. `false` if it was not
+/// done.
+pub async fn undo(pool: &PgPool, date: Date, chore_id: i64) -> Result<bool> {
     Ok(sqlx::query!(
-        "UPDATE chore_instances ci SET done_by_person_id = NULL, done_at = NULL
-         FROM chores c
-         WHERE c.id = ci.chore_id AND c.key = $1 AND ci.date = $2 AND ci.done_at IS NOT NULL",
-        key,
+        "UPDATE chore_instances SET done_by_person_id = NULL, done_at = NULL
+         WHERE chore_id = $1 AND date = $2 AND done_at IS NOT NULL",
+        chore_id,
         date.to_sqlx()
     )
     .execute(pool)
@@ -191,19 +395,20 @@ pub async fn undo_by_key(pool: &PgPool, date: Date, key: &str) -> Result<bool> {
         > 0)
 }
 
-/// Marks `date`'s instance of chore `key` done by `person_id` at `at`.
-pub async fn complete_by_key(
+/// Marks `date`'s instance of chore `chore_id` done by `person_id` at `at`.
+/// `NotFound` for an unknown or removed chore.
+pub async fn complete(
     pool: &PgPool,
     date: Date,
-    key: &str,
+    chore_id: i64,
     person_id: i64,
     at: Timestamp,
 ) -> Result<CompleteOutcome> {
     ensure_day(pool, date).await?;
     let id = sqlx::query_scalar!(
         "SELECT ci.id FROM chore_instances ci JOIN chores c ON c.id = ci.chore_id
-         WHERE c.key = $1 AND ci.date = $2",
-        key,
+         WHERE c.id = $1 AND ci.date = $2 AND c.archived_at IS NULL",
+        chore_id,
         date.to_sqlx()
     )
     .fetch_optional(pool)
@@ -246,16 +451,18 @@ pub async fn complete_instance(
     })
 }
 
-/// Instances filtered by date and/or id (NULL filter = no filter).
+/// Instances filtered by date (active chores only) and/or id (any chore).
+/// A NULL filter is no filter.
 async fn load(pool: &PgPool, date: Option<Date>, id: Option<i64>) -> Result<Vec<ChoreStatus>> {
     let rows = sqlx::query!(
-        r#"SELECT ci.id, c.key, c.name, ci.date, c.due_local_time,
+        r#"SELECT ci.id, c.id AS chore_id, c.key, c.name, ci.date, c.due_local_time,
                   pa.display_name AS "assignee?", pd.display_name AS "done_by?", ci.done_at
            FROM chore_instances ci
            JOIN chores c ON c.id = ci.chore_id
            LEFT JOIN persons pa ON pa.id = ci.assignee_person_id
            LEFT JOIN persons pd ON pd.id = ci.done_by_person_id
-           WHERE ($1::date IS NULL OR ci.date = $1) AND ($2::bigint IS NULL OR ci.id = $2)
+           WHERE ($1::date IS NULL OR (ci.date = $1 AND c.archived_at IS NULL))
+             AND ($2::bigint IS NULL OR ci.id = $2)
            ORDER BY ci.date, c.due_local_time, c.key"#,
         date.map(ToSqlx::to_sqlx) as Option<jiff_sqlx::Date>,
         id
@@ -266,6 +473,7 @@ async fn load(pool: &PgPool, date: Option<Date>, id: Option<i64>) -> Result<Vec<
         .into_iter()
         .map(|r| ChoreStatus {
             instance_id: r.id,
+            chore_id: r.chore_id,
             key: r.key,
             name: r.name,
             date: r.date.to_jiff(),
@@ -288,6 +496,8 @@ mod tests {
     const AT: Timestamp = Timestamp::constant(1_797_076_800, 0); // 2026-12-12T12:00:00Z
     const J: i64 = 1;
     const V: i64 = 2;
+    /// The seeded 維妮刷牙 (after walk_am and walk_pm, since removed).
+    const BRUSH: i64 = 3;
 
     #[test]
     fn rota_alternates_from_anchor_across_month_and_year_ends() {
@@ -325,6 +535,7 @@ mod tests {
         let day = day_status(&pool, date(2026, 12, 12)).await.unwrap();
         assert_eq!(day.len(), 1, "walks are not tracked");
         assert_eq!(day[0].key, "brush");
+        assert_eq!(day[0].chore_id, BRUSH);
         assert_eq!(day[0].due, jiff::civil::time(21, 30, 0, 0));
         assert_eq!(day[0].assignee.as_deref(), Some("Vicky"));
         assert_eq!(day[0].done, None);
@@ -348,9 +559,7 @@ mod tests {
         let vicky = person_id(&pool, "vicky").await;
 
         // Anyone may do it, not just the assignee.
-        let CompleteOutcome::Completed(s) = complete_by_key(&pool, d, "brush", jonathan, AT)
-            .await
-            .unwrap()
+        let CompleteOutcome::Completed(s) = complete(&pool, d, BRUSH, jonathan, AT).await.unwrap()
         else {
             panic!("first completion should win");
         };
@@ -390,9 +599,7 @@ mod tests {
         let jonathan = person_id(&pool, "jonathan").await;
         let d = date(2026, 12, 12);
         assert_eq!(
-            complete_by_key(&pool, d, "walk_am", jonathan, AT)
-                .await
-                .unwrap(),
+            complete(&pool, d, 1, jonathan, AT).await.unwrap(),
             CompleteOutcome::NotFound
         );
         assert_eq!(
@@ -422,7 +629,7 @@ mod tests {
     async fn looking_ahead_is_read_only_and_completion_can_be_undone(pool: PgPool) {
         let v = person_id(&pool, "vicky").await;
         let day = date(2026, 12, 12);
-        complete_by_key(&pool, day, "brush", v, AT).await.unwrap();
+        complete(&pool, day, BRUSH, v, AT).await.unwrap();
         let days = between(&pool, day, date(2026, 12, 14)).await.unwrap();
         let who: Vec<_> = days
             .iter()
@@ -437,8 +644,104 @@ mod tests {
             .unwrap();
         assert_eq!(rows, 1, "no instance created for a future date");
 
-        assert!(undo_by_key(&pool, day, "brush").await.unwrap());
-        assert!(!undo_by_key(&pool, day, "brush").await.unwrap());
+        assert!(undo(&pool, day, BRUSH).await.unwrap());
+        assert!(!undo(&pool, day, BRUSH).await.unwrap());
         assert_eq!(day_status(&pool, day).await.unwrap()[0].done, None);
+    }
+
+    #[sqlx::test]
+    async fn chores_are_added_edited_and_removed(pool: PgPool) {
+        let (j, v) = (
+            person_id(&pool, "jonathan").await,
+            person_id(&pool, "vicky").await,
+        );
+        let today = date(2026, 12, 12);
+        let dishes = NewChore {
+            name: "洗碗".into(),
+            due: jiff::civil::time(20, 0, 0, 0),
+            remind_if_undone: true,
+            first: Some(j),
+        };
+        let ChoreOutcome::Done(c) = add(&pool, &dishes, today).await.unwrap() else {
+            panic!("added")
+        };
+        assert!(c.rotates);
+        assert_eq!(
+            add(&pool, &dishes, today).await.unwrap(),
+            ChoreOutcome::NameTaken
+        );
+
+        // Today's instance exists at once; the rota runs from the speaker today.
+        let day = day_status(&pool, today).await.unwrap();
+        assert_eq!(day.len(), 2);
+        let mine = day.iter().find(|s| s.chore_id == c.id).unwrap();
+        assert_eq!(mine.assignee.as_deref(), Some("Jonathan"));
+        let ahead = between(&pool, date(2026, 12, 13), date(2026, 12, 13))
+            .await
+            .unwrap();
+        let tomorrow = ahead.iter().find(|d| d.chore_id == c.id).unwrap();
+        assert_eq!(tomorrow.assignee.as_deref(), Some("Vicky"));
+
+        // Re-anchoring moves today's open instance to the new person.
+        let change = ChoreChange {
+            due: Some(jiff::civil::time(21, 0, 0, 0)),
+            rota: Some(Some(v)),
+            ..Default::default()
+        };
+        let ChoreOutcome::Done(e) = edit(&pool, c.id, &change, today).await.unwrap() else {
+            panic!("edited")
+        };
+        assert_eq!(e.due, jiff::civil::time(21, 0, 0, 0));
+        let day = day_status(&pool, today).await.unwrap();
+        let mine = day.iter().find(|s| s.chore_id == c.id).unwrap();
+        assert_eq!(mine.assignee.as_deref(), Some("Vicky"));
+
+        // Anyone: no assignee from now on.
+        let anyone = ChoreChange {
+            rota: Some(None),
+            ..Default::default()
+        };
+        edit(&pool, c.id, &anyone, today).await.unwrap();
+        let day = day_status(&pool, today).await.unwrap();
+        assert_eq!(
+            day.iter().find(|s| s.chore_id == c.id).unwrap().assignee,
+            None
+        );
+
+        // A name another chore has is refused.
+        let clash = ChoreChange {
+            name: Some("維妮刷牙".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            edit(&pool, c.id, &clash, today).await.unwrap(),
+            ChoreOutcome::NameTaken
+        );
+        assert_eq!(
+            edit(&pool, 999, &anyone, today).await.unwrap(),
+            ChoreOutcome::NotFound
+        );
+
+        // Done yesterday, removed today: history stays, today goes.
+        let yesterday = date(2026, 12, 11);
+        complete(&pool, yesterday, c.id, j, AT).await.unwrap();
+        let removed = archive(&pool, c.id, today, AT).await.unwrap();
+        assert_eq!(removed.map(|r| r.name), Some("洗碗".into()));
+        assert_eq!(archive(&pool, c.id, today, AT).await.unwrap(), None);
+        assert_eq!(day_status(&pool, today).await.unwrap().len(), 1);
+        assert_eq!(
+            complete(&pool, today, c.id, j, AT).await.unwrap(),
+            CompleteOutcome::NotFound
+        );
+        let past = between(&pool, yesterday, date(2026, 12, 13)).await.unwrap();
+        let kept: Vec<_> = past.iter().filter(|d| d.chore_id == c.id).collect();
+        assert_eq!(kept.len(), 1, "only the day it was done");
+        assert_eq!(kept[0].date, yesterday);
+
+        // The name is free again.
+        assert!(matches!(
+            add(&pool, &dishes, today).await.unwrap(),
+            ChoreOutcome::Done(_)
+        ));
     }
 }

@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO chores (key, name, due_local_time, remind_if_undone, rotation,\n                             rota_start_date, rota_start_person_id)\n         VALUES (gen_random_uuid()::text, $1, $2, $3, $4, $5, $6)\n         ON CONFLICT (name) WHERE archived_at IS NULL DO NOTHING\n         RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "chores",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Time",
+        "Bool",
+        "Text",
+        "Date",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "465a9cd7026824689e0c4110a9a208712ffb6fb074ff2eaaf266de5745a40300"
+}

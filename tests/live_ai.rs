@@ -249,3 +249,44 @@ live!(small_talk_and_lists, h, {
     assert!(h.say("今天").await.contains("今天 12/12"));
     assert!(h.say("備忘清單").await.contains(&format!("#{}", h.food)));
 });
+
+live!(a_daily_chore_is_set_up_by_talking, h, {
+    h.say("新增家務：每天晚上八點半洗碗，我們輪流，今天先 Vicky")
+        .await;
+    let all = chores::active(&h.state.db).await.unwrap();
+    let dishes = all.iter().find(|c| c.name.contains("碗")).expect("洗碗");
+    assert_eq!(dishes.due, jiff::civil::time(20, 30, 0, 0));
+    assert!(dishes.rotates);
+    let day = chores::local_date(now(), &h.state.tz);
+    let today = chores::day_status(&h.state.db, day).await.unwrap();
+    let on_duty = today.iter().find(|s| s.chore_id == dishes.id).unwrap();
+    assert_eq!(on_duty.assignee.as_deref(), Some("Vicky"));
+    assert_eq!(
+        reminders::upcoming(&h.state.db, &h.state.tz)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "a daily chore, not a reminder"
+    );
+
+    h.say("碗洗好了").await;
+    let today = chores::day_status(&h.state.db, day).await.unwrap();
+    let done = today.iter().find(|s| s.chore_id == dishes.id).unwrap();
+    assert_eq!(done.done.as_ref().unwrap().by, "Jonathan");
+    assert!(
+        today
+            .iter()
+            .find(|s| s.key == "brush")
+            .unwrap()
+            .done
+            .is_none()
+    );
+
+    h.say("洗碗改到九點").await;
+    let edited = chores::find(&h.state.db, dishes.id).await.unwrap().unwrap();
+    assert_eq!(edited.due, jiff::civil::time(21, 0, 0, 0));
+
+    h.say("洗碗不用排了，刪掉").await;
+    assert_eq!(chores::find(&h.state.db, dishes.id).await.unwrap(), None);
+});
