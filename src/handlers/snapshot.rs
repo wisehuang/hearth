@@ -6,7 +6,9 @@
 use anyhow::Result;
 use jiff::{SignedDuration, Timestamp};
 
-use super::commands::{hhmm, local_datetime_label, mentions, reminder_when, weekday_zh};
+use super::commands::{
+    chore_summary, hhmm, local_datetime_label, mentions, reminder_when, weekday_zh,
+};
 use crate::AppState;
 use crate::domain::chores::{self, DayChore, local_date};
 use crate::domain::{identity, memos, reminders};
@@ -42,9 +44,17 @@ pub async fn build(state: &AppState, speaker: &str, now: Timestamp) -> Result<St
         members.join("、"),
     );
 
-    out.push_str("\n每日輪值：\n");
     let week = jiff::Span::new().days(DAYS);
     let days = chores::between(pool, today.checked_sub(week)?, today.checked_add(week)?).await?;
+    section(&mut out, "家務", &chores::active(pool).await?, |c| {
+        let on_duty = days
+            .iter()
+            .find(|d| d.chore_id == c.id && d.date == today)
+            .and_then(|d| d.assignee.as_deref());
+        format!("#{} {}", c.id, chore_summary(c, on_duty))
+    });
+
+    out.push_str("\n每日輪值：\n");
     for d in &days {
         let mark = if d.date == today { "（今天）" } else { "" };
         out.push_str(&format!("{}{mark}\n", chore_line(d, today, tz)));

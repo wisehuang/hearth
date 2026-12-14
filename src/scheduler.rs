@@ -25,7 +25,7 @@ const TICK: Duration = Duration::from_secs(60);
 /// A claimed row whose sender died is retried after this.
 const LEASE: SignedDuration = SignedDuration::from_mins(5);
 /// PLAN §4: remind when a chore is still open this long after its due time.
-const REMIND_AFTER: SignedDuration = SignedDuration::from_mins(15);
+pub const REMIND_AFTER: SignedDuration = SignedDuration::from_mins(15);
 /// LINE retry keys are valid for 24h; anything older is not sent (and a
 /// reminder that late is noise anyway).
 const MAX_AGE: SignedDuration = SignedDuration::from_hours(23);
@@ -805,10 +805,10 @@ mod tests {
         let identity::BindOutcome::Bound(j) = j else {
             panic!()
         };
-        chores::complete_by_key(
+        chores::complete(
             &pool,
             jiff::civil::date(2026, 12, 14),
-            "brush",
+            3, // 維妮刷牙
             j.id,
             ts("2026-12-14T13:00:00Z"),
         )

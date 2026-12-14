@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, key, rotation, rota_start_date, rota_start_person_id FROM chores",
+  "query": "SELECT id, key, rotation, rota_start_date, rota_start_person_id\n             FROM chores WHERE archived_at IS NULL",
   "describe": {
     "columns": [
       {
@@ -70,5 +70,5 @@
       true
     ]
   },
-  "hash": "d0b8457ce8f30a13b4e60f0b098464439c1a96164b0b42407800ec6187147aa3"
+  "hash": "9ba6b5774b69c7b0d9f76a7a8266df8ded2b9075f259bc3883afc0e2c10d5e44"
 }

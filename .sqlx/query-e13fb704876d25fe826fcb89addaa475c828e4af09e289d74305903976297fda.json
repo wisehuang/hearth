@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT ci.id, c.key, c.name, ci.date, c.due_local_time,\n                  pa.display_name AS \"assignee?\", pd.display_name AS \"done_by?\", ci.done_at\n           FROM chore_instances ci\n           JOIN chores c ON c.id = ci.chore_id\n           LEFT JOIN persons pa ON pa.id = ci.assignee_person_id\n           LEFT JOIN persons pd ON pd.id = ci.done_by_person_id\n           WHERE ($1::date IS NULL OR ci.date = $1) AND ($2::bigint IS NULL OR ci.id = $2)\n           ORDER BY ci.date, c.due_local_time, c.key",
+  "query": "SELECT ci.id, c.id AS chore_id, c.key, c.name, ci.date, c.due_local_time,\n                  pa.display_name AS \"assignee?\", pd.display_name AS \"done_by?\", ci.done_at\n           FROM chore_instances ci\n           JOIN chores c ON c.id = ci.chore_id\n           LEFT JOIN persons pa ON pa.id = ci.assignee_person_id\n           LEFT JOIN persons pd ON pd.id = ci.done_by_person_id\n           WHERE ($1::date IS NULL OR (ci.date = $1 AND c.archived_at IS NULL))\n             AND ($2::bigint IS NULL OR ci.id = $2)\n           ORDER BY ci.date, c.due_local_time, c.key",
   "describe": {
     "columns": [
       {
@@ -16,6 +16,17 @@
       },
       {
         "ordinal": 1,
+        "name": "chore_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "chores",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
         "name": "key",
         "type_info": "Text",
         "origin": {
@@ -26,7 +37,7 @@
         }
       },
       {
-        "ordinal": 2,
+        "ordinal": 3,
         "name": "name",
         "type_info": "Text",
         "origin": {
@@ -37,7 +48,7 @@
         }
       },
       {
-        "ordinal": 3,
+        "ordinal": 4,
         "name": "date",
         "type_info": "Date",
         "origin": {
@@ -48,7 +59,7 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
         "name": "due_local_time",
         "type_info": "Time",
         "origin": {
@@ -59,7 +70,7 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 6,
         "name": "assignee?",
         "type_info": "Text",
         "origin": {
@@ -70,7 +81,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
         "name": "done_by?",
         "type_info": "Text",
         "origin": {
@@ -81,7 +92,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 8,
         "name": "done_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -106,8 +117,9 @@
       false,
       false,
       false,
+      false,
       true
     ]
   },
-  "hash": "4ff3da8e8a603b18859ac000f9587d3f0bbfcbfb5115b89e1b363cb88ded145f"
+  "hash": "e13fb704876d25fe826fcb89addaa475c828e4af09e289d74305903976297fda"
 }

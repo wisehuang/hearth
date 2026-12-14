@@ -5,7 +5,7 @@
 //! `handlers::commands`. A call that makes no sense is answered with an
 //! explanation the model can act on, never guessed at.
 
-use jiff::civil::{Date, DateTime, Weekday};
+use jiff::civil::{Date, DateTime, Time, Weekday};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -55,11 +55,22 @@ pub enum Action {
     ReopenMemo {
         id: i64,
     },
-    /// Today's brushing was done by `by` (a slug), or by the speaker.
-    Brushed {
+    /// Today's chore `id` was done by `by` (a slug), or by the speaker.
+    CompleteChore {
+        id: i64,
         by: Option<String>,
     },
-    UndoBrushed,
+    UndoChore {
+        id: i64,
+    },
+    AddChore(NewChore),
+    EditChore {
+        id: i64,
+        change: ChoreChange,
+    },
+    RemoveChore {
+        id: i64,
+    },
     Reminder(NewReminder),
     EditReminder {
         id: i64,
@@ -88,6 +99,28 @@ pub struct NewReminder {
     pub repeat: Repeat,
     pub assignees: Vec<String>,
     pub rotate: bool,
+}
+
+/// A daily chore. With `rotate`, members take turns starting with `first`
+/// (a slug; the speaker if `None`) today; without, anyone does it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewChore {
+    pub name: String,
+    pub due: Time,
+    pub remind: bool,
+    pub rotate: bool,
+    pub first: Option<String>,
+}
+
+/// What to change about a chore; `None` leaves it as it is. `first` implies
+/// taking turns.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChoreChange {
+    pub name: Option<String>,
+    pub due: Option<Time>,
+    pub remind: Option<bool>,
+    pub rotate: Option<bool>,
+    pub first: Option<String>,
 }
 
 /// What to change about a reminder; `None` leaves it as it is.
@@ -136,7 +169,7 @@ pub fn definitions(members: &[Person]) -> Value {
         tool("who_am_i", "顯示說話者的帳號綁定到誰", json!({})),
         tool(
             "get_chores",
-            "查某段日期每天輪到誰刷牙、誰在幾點完成。現況裡已有的日期不用查；一次最多 92 天",
+            "查某段日期每天各項家務輪到誰、誰在幾點完成。現況裡已有的日期不用查；一次最多 92 天",
             json!({
                 "from": date, "to": date
             })
@@ -149,17 +182,49 @@ pub fn definitions(members: &[Person]) -> Value {
             })
         ),
         tool(
-            "complete_brushing",
-            "記錄今天的維妮刷牙完成",
+            "complete_chore",
+            "記錄今天的一項家務完成（例如刷好牙了）",
             json!({
+                "id": {"type": "integer", "description": "現況「家務」裡的編號"},
                 "by": {"type": ["string", "null"], "enum": person_or_null,
-                       "description": "實際刷的人；說話者自己刷的填 null"}
+                       "description": "實際做的人；說話者自己做的填 null"}
             })
         ),
         tool(
-            "undo_brushing",
-            "把今天的維妮刷牙改回未完成（按錯，或要改記給別人時先用這個）",
-            json!({})
+            "undo_chore",
+            "把今天的一項家務改回未完成（按錯，或要改記給別人時先用這個）",
+            json!({"id": id})
+        ),
+        tool(
+            "add_chore",
+            "新增每天都要做、要記錄誰做了的家務（例如洗碗、倒垃圾、餵維妮），會出現在「今天」裡。不是每天做的事用提醒",
+            json!({
+                "name": {"type": "string", "description": "家務名稱，簡短，不含時間和人名"},
+                "time": {"type": "string", "description": "每天應該完成的當地時間 HH:MM；沒說就問"},
+                "rotate": {"type": "boolean", "description": "成員每天輪流；false 表示誰做都可以"},
+                "first": {"type": ["string", "null"], "enum": person_or_null,
+                          "description": "輪流時今天輪到誰；「我」是說話者；沒說填 null"},
+                "remind": {"type": "boolean",
+                           "description": "過了時間 15 分鐘還沒完成就推播提醒（佔每月提醒額度）。沒說不要提醒就填 true"}
+            })
+        ),
+        tool(
+            "edit_chore",
+            "修改一項家務，編號不變。不改的欄位填 null",
+            json!({
+                "id": id,
+                "name": {"type": ["string", "null"]},
+                "time": {"type": ["string", "null"], "description": "HH:MM"},
+                "rotate": {"type": ["boolean", "null"]},
+                "first": {"type": ["string", "null"], "enum": person_or_null,
+                          "description": "從今天起重新輪流，今天輪到誰"},
+                "remind": {"type": ["boolean", "null"]}
+            })
+        ),
+        tool(
+            "remove_chore",
+            "刪除一項家務，從今天起不再出現；之前的紀錄保留",
+            json!({"id": id})
         ),
         tool(
             "add_memo",
@@ -274,6 +339,18 @@ struct RawReminder {
     rotate: Option<bool>,
 }
 
+#[derive(Deserialize)]
+struct RawChore {
+    name: Option<String>,
+    time: Option<String>,
+    rotate: Option<bool>,
+    first: Option<String>,
+    remind: Option<bool>,
+}
+
+/// Longest chore name, in characters: it is a label on a card.
+const MAX_CHORE_NAME: usize = 30;
+
 /// The [`Action`] for a tool call, or what is wrong with it (for the model).
 pub fn parse_call(name: &str, arguments: &str) -> Result<Action, String> {
     Ok(match name {
@@ -307,16 +384,57 @@ pub fn parse_call(name: &str, arguments: &str) -> Result<Action, String> {
                 query: filled(args::<Query>(arguments)?.query)?,
             }
         }
-        "complete_brushing" => {
+        "complete_chore" => {
             #[derive(Deserialize)]
-            struct By {
+            struct Done {
+                id: i64,
                 by: Option<String>,
             }
-            Action::Brushed {
-                by: args::<By>(arguments)?.by.map(|s| s.to_ascii_lowercase()),
+            let done: Done = args(arguments)?;
+            Action::CompleteChore {
+                id: done.id,
+                by: done.by.map(|s| s.to_ascii_lowercase()),
             }
         }
-        "undo_brushing" => Action::UndoBrushed,
+        "undo_chore" => Action::UndoChore {
+            id: args::<Id>(arguments)?.id,
+        },
+        "add_chore" => {
+            let raw: RawChore = args(arguments)?;
+            let rotate = raw.rotate.unwrap_or_default();
+            let first = raw.first.map(|s| s.to_ascii_lowercase());
+            if first.is_some() && !rotate {
+                return Err("first 只在輪流時填；不輪流就是誰做都可以".into());
+            }
+            Action::AddChore(NewChore {
+                name: chore_name(raw.name.unwrap_or_default())?,
+                due: clock(raw.time.as_deref().unwrap_or_default())?,
+                remind: raw.remind.unwrap_or(true),
+                rotate,
+                first,
+            })
+        }
+        "edit_chore" => {
+            let id = args::<Id>(arguments)?.id;
+            let raw: RawChore = args(arguments)?;
+            let change = ChoreChange {
+                name: raw.name.map(chore_name).transpose()?,
+                due: raw.time.as_deref().map(clock).transpose()?,
+                remind: raw.remind,
+                rotate: raw.rotate,
+                first: raw.first.map(|s| s.to_ascii_lowercase()),
+            };
+            if change.rotate == Some(false) && change.first.is_some() {
+                return Err("不輪流就不能指定 first".into());
+            }
+            if change == ChoreChange::default() {
+                return Err("沒有要修改的欄位".into());
+            }
+            Action::EditChore { id, change }
+        }
+        "remove_chore" => Action::RemoveChore {
+            id: args::<Id>(arguments)?.id,
+        },
         "add_memo" => Action::AddMemo {
             text: filled(args::<Text>(arguments)?.text)?,
         },
@@ -412,6 +530,18 @@ fn filled(text: String) -> Result<String, String> {
 fn local_time(s: &str) -> Result<DateTime, String> {
     DateTime::strptime("%Y-%m-%dT%H:%M", s)
         .map_err(|_| "at 要是 YYYY-MM-DDTHH:MM；時間不明確就問使用者".into())
+}
+
+fn clock(s: &str) -> Result<Time, String> {
+    Time::strptime("%H:%M", s).map_err(|_| "time 要是 HH:MM；時間不明確就問使用者".into())
+}
+
+fn chore_name(name: String) -> Result<String, String> {
+    let name = filled(name)?;
+    if name.chars().count() > MAX_CHORE_NAME {
+        return Err(format!("家務名稱太長，請縮短到 {MAX_CHORE_NAME} 字內"));
+    }
+    Ok(name)
 }
 
 fn local_date(s: &str) -> Result<Date, String> {
@@ -553,6 +683,26 @@ mod tests {
             ),
             ("edit_reminder", json!({"id": 1})),
             ("add_memo", json!({"text": ""})),
+            (
+                "add_chore",
+                json!({"name": "洗碗", "time": "晚上", "rotate": true, "first": null, "remind": true}),
+            ),
+            (
+                "add_chore",
+                json!({"name": "洗碗", "time": "20:00", "rotate": false, "first": "vicky", "remind": true}),
+            ),
+            (
+                "add_chore",
+                json!({"name": " ", "time": "20:00", "rotate": false, "first": null, "remind": true}),
+            ),
+            (
+                "edit_chore",
+                json!({"id": 1, "name": null, "time": null, "rotate": null, "first": null, "remind": null}),
+            ),
+            (
+                "edit_chore",
+                json!({"id": 1, "name": null, "time": null, "rotate": false, "first": "vicky", "remind": null}),
+            ),
             ("complete_memo", json!({})),
             ("forget_memory", json!({"id": "過敏那件"})),
             ("bind_account", json!({"name": "維琪"})),
@@ -585,6 +735,45 @@ mod tests {
                     assignees: Some(vec![]),
                     ..Default::default()
                 }
+            }
+        );
+    }
+
+    #[test]
+    fn chores_parse() {
+        assert_eq!(
+            parse(
+                "add_chore",
+                json!({"name": " 洗碗 ", "time": "20:30", "rotate": true, "first": "Vicky", "remind": false})
+            )
+            .unwrap(),
+            Action::AddChore(NewChore {
+                name: "洗碗".into(),
+                due: jiff::civil::time(20, 30, 0, 0),
+                remind: false,
+                rotate: true,
+                first: Some("vicky".into()),
+            })
+        );
+        assert_eq!(
+            parse(
+                "edit_chore",
+                json!({"id": 4, "name": null, "time": "21:00", "rotate": null, "first": null, "remind": null})
+            )
+            .unwrap(),
+            Action::EditChore {
+                id: 4,
+                change: ChoreChange {
+                    due: Some(jiff::civil::time(21, 0, 0, 0)),
+                    ..Default::default()
+                }
+            }
+        );
+        assert_eq!(
+            parse("complete_chore", json!({"id": 3, "by": "Vicky"})).unwrap(),
+            Action::CompleteChore {
+                id: 3,
+                by: Some("vicky".into())
             }
         );
     }

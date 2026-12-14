@@ -19,7 +19,7 @@ use crate::domain::reminders::{self, CancelOutcome, Plan, Repeat, ReplaceOutcome
 use crate::domain::{memos, quota};
 use crate::line::client::Message;
 use crate::memory::ForgetOutcome;
-use crate::tools::{Action, NewReminder, ReminderChange};
+use crate::tools::{Action, ChoreChange, NewChore, NewReminder, ReminderChange};
 
 pub const HELP: &str = "用「hearth」開頭、@我，或回覆我的訊息，直接用說的就好。我問你問題時，3 分鐘內可以直接回答。例如：
 ・hearth 今天
@@ -27,6 +27,7 @@ pub const HELP: &str = "用「hearth」開頭、@我，或回覆我的訊息，�
 ・hearth 飼料買好了／剛剛那個按錯了
 ・hearth 明天 18:00 提醒我帶維妮看醫生
 ・hearth 每週三 20:00 提醒倒垃圾，我們輪流
+・hearth 新增家務：每天 20:00 洗碗，我們輪流
 ・hearth 看醫生改到 19:00／不用提醒看醫生了
 ・hearth 這週六輪到誰？／維妮什麼時候看醫生？
 ・hearth 記住維妮對雞肉過敏／維妮可以吃什麼？
@@ -114,8 +115,11 @@ pub async fn run(
         | Action::EditMemo { .. }
         | Action::CompleteMemo { .. }
         | Action::ReopenMemo { .. }
-        | Action::Brushed { .. }
-        | Action::UndoBrushed
+        | Action::CompleteChore { .. }
+        | Action::UndoChore { .. }
+        | Action::AddChore(_)
+        | Action::EditChore { .. }
+        | Action::RemoveChore { .. }
         | Action::Reminder(_)
         | Action::EditReminder { .. }
         | Action::CancelReminder { .. }
@@ -259,32 +263,43 @@ async fn person_action(
             Some(m) => show(format!("已改回待辦 #{}：{}", m.id, m.text)),
             None => no_memo(id),
         },
-        Action::Brushed { by } => {
+        Action::CompleteChore { id, by } => {
             let members = identity::persons(pool).await?;
-            let who = match &by {
-                None => p,
-                Some(slug) => match members.iter().find(|m| &m.slug == slug) {
-                    Some(m) => m,
-                    None => return Ok(unknown_person(slug, &members)),
-                },
+            let who = match member_or(by.as_deref(), p, &members) {
+                Ok(m) => m,
+                Err(outcome) => return Ok(outcome),
             };
             let date = local_date(now, tz);
-            match chores::complete_by_key(pool, date, "brush", who.id, now).await? {
+            match chores::complete(pool, date, id, who.id, now).await? {
                 chores::CompleteOutcome::Completed(s) => {
                     show(format!("{} 完成，記錄為 {}", s.name, who.display_name))
                 }
                 chores::CompleteOutcome::AlreadyDone(s) => show(done_line(&s, tz)),
-                // complete_by_key looks up today's instance, so NotToday can't occur.
+                // complete looks up today's instance, so NotToday can't occur.
                 chores::CompleteOutcome::NotToday(_) | chores::CompleteOutcome::NotFound => {
-                    refused("今天沒有刷牙這項")
+                    no_chore(id)
                 }
             }
         }
-        Action::UndoBrushed => {
-            if chores::undo_by_key(pool, local_date(now, tz), "brush").await? {
-                show("已把今天的維妮刷牙改回未完成")
-            } else {
-                refused("今天的維妮刷牙本來就還沒完成")
+        Action::UndoChore { id } => match chores::find(pool, id).await? {
+            None => no_chore(id),
+            Some(c) => {
+                if chores::undo(pool, local_date(now, tz), id).await? {
+                    show(format!("已把今天的{}改回未完成", c.name))
+                } else {
+                    refused(format!("今天的{}本來就還沒完成", c.name))
+                }
+            }
+        },
+        Action::AddChore(new) => add_chore(state, new, p, now).await?,
+        Action::EditChore { id, change } => edit_chore(state, id, change, p, now).await?,
+        Action::RemoveChore { id } => {
+            match chores::archive(pool, id, local_date(now, tz), now).await? {
+                Some(c) => show(format!(
+                    "已刪除家務 #{}：{}（之前的紀錄保留）",
+                    c.id, c.name
+                )),
+                None => no_chore(id),
             }
         }
         Action::Reminder(new) => add_reminder(state, new, p, now).await?,
@@ -309,6 +324,136 @@ async fn person_action(
         Action::Forget { id } => forget(state, &id).await,
         _ => unreachable!("only person-scoped actions are routed here"),
     })
+}
+
+fn no_chore(id: i64) -> Outcome {
+    refused(format!("找不到家務 #{id}"))
+}
+
+/// The person `slug` names, or the speaker.
+fn member_or<'a>(
+    slug: Option<&str>,
+    speaker: &'a Person,
+    members: &'a [Person],
+) -> Result<&'a Person, Outcome> {
+    match slug {
+        None => Ok(speaker),
+        Some(slug) => members
+            .iter()
+            .find(|m| m.slug == slug)
+            .ok_or_else(|| unknown_person(slug, members)),
+    }
+}
+
+async fn add_chore(state: &AppState, new: NewChore, p: &Person, now: Timestamp) -> Result<Outcome> {
+    let members = identity::persons(&state.db).await?;
+    let first = if new.rotate {
+        match member_or(new.first.as_deref(), p, &members) {
+            Ok(m) => Some(m.id),
+            Err(outcome) => return Ok(outcome),
+        }
+    } else {
+        None
+    };
+    let today = local_date(now, &state.tz);
+    let chore = chores::NewChore {
+        name: new.name,
+        due: new.due,
+        remind_if_undone: new.remind,
+        first,
+    };
+    chore_receipt(
+        state,
+        "已新增家務",
+        chores::add(&state.db, &chore, today).await?,
+        today,
+    )
+    .await
+}
+
+async fn edit_chore(
+    state: &AppState,
+    id: i64,
+    change: ChoreChange,
+    p: &Person,
+    now: Timestamp,
+) -> Result<Outcome> {
+    let pool = &state.db;
+    let today = local_date(now, &state.tz);
+    let Some(old) = chores::find(pool, id).await? else {
+        return Ok(no_chore(id));
+    };
+    let members = identity::persons(pool).await?;
+    let rota = match (change.rotate, change.first.as_deref()) {
+        (Some(false), _) => Some(None),
+        (None | Some(true), Some(slug)) => match member_or(Some(slug), p, &members) {
+            Ok(m) => Some(Some(m.id)),
+            Err(outcome) => return Ok(outcome),
+        },
+        // Already taking turns: nothing to change.
+        (Some(true), None) if old.rotates => None,
+        // Starting to take turns with no one named: the speaker starts.
+        (Some(true), None) => Some(Some(p.id)),
+        (None, None) => None,
+    };
+    let change = chores::ChoreChange {
+        name: change.name,
+        due: change.due,
+        remind_if_undone: change.remind,
+        rota,
+    };
+    chore_receipt(
+        state,
+        "已修改家務",
+        chores::edit(pool, id, &change, today).await?,
+        today,
+    )
+    .await
+}
+
+/// "已新增家務 #3：洗碗 每天 20:00，輪流（今天輪到 Vicky），沒做完 20:15 提醒"
+async fn chore_receipt(
+    state: &AppState,
+    head: &str,
+    outcome: chores::ChoreOutcome,
+    today: jiff::civil::Date,
+) -> Result<Outcome> {
+    Ok(match outcome {
+        chores::ChoreOutcome::Done(c) => {
+            let on_duty = chores::day_status(&state.db, today)
+                .await?
+                .into_iter()
+                .find(|s| s.chore_id == c.id)
+                .and_then(|s| s.assignee);
+            show(format!(
+                "{head} #{}：{}",
+                c.id,
+                chore_summary(&c, on_duty.as_deref())
+            ))
+        }
+        chores::ChoreOutcome::NameTaken => refused("已經有同名的家務了，請換個名字或修改原本那項"),
+        chores::ChoreOutcome::NotFound => refused("找不到這項家務"),
+    })
+}
+
+/// "洗碗 每天 20:00，輪流（今天輪到 Vicky），沒做完 20:15 提醒"
+pub(crate) fn chore_summary(c: &chores::Chore, on_duty: Option<&str>) -> String {
+    let who = match (c.rotates, on_duty) {
+        (true, Some(name)) => format!("輪流（今天輪到 {name}）"),
+        (true, None) => "輪流".to_owned(),
+        (false, _) => "誰做都可以".to_owned(),
+    };
+    let remind = if c.remind_if_undone {
+        let at = c.due.saturating_add(crate::scheduler::REMIND_AFTER);
+        format!("沒做完 {} 提醒", at.strftime("%H:%M"))
+    } else {
+        "不提醒".to_owned()
+    };
+    format!(
+        "{} 每天 {}，{who}，{remind}",
+        c.name,
+        c.due.strftime("%H:%M")
+    )
 }
 
 fn unknown_person(slug: &str, members: &[Person]) -> Outcome {
@@ -829,7 +974,12 @@ mod tests {
         }
     }
 
-    const BRUSHED: Action = Action::Brushed { by: None };
+    /// The seeded 維妮刷牙 (after walk_am and walk_pm, since removed).
+    const BRUSH: i64 = 3;
+    const BRUSHED: Action = Action::CompleteChore {
+        id: BRUSH,
+        by: None,
+    };
 
     fn memo(text: &str) -> Action {
         Action::AddMemo { text: text.into() }
@@ -881,7 +1031,8 @@ mod tests {
         for action in [
             memo("買飼料"),
             BRUSHED,
-            Action::UndoBrushed,
+            Action::UndoChore { id: BRUSH },
+            Action::RemoveChore { id: BRUSH },
             Action::ReopenMemo { id: 1 },
             Action::CompleteMemo { id: 1 },
             Action::CancelReminder { id: 1 },
@@ -1285,10 +1436,87 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn chores_are_set_up_by_talking(pool: PgPool) {
+        let s = state(pool);
+        act(&s, Some("Uj"), bind("jonathan")).await;
+        let dishes = |first: Option<&str>| {
+            Action::AddChore(NewChore {
+                name: "洗碗".into(),
+                due: jiff::civil::time(20, 30, 0, 0),
+                remind: true,
+                rotate: true,
+                first: first.map(Into::into),
+            })
+        };
+        assert!(
+            act(&s, Some("Uj"), dishes(Some("bob")))
+                .await
+                .contains("找不到「bob」")
+        );
+        // No one named: the speaker starts.
+        assert_eq!(
+            act(&s, Some("Uj"), dishes(None)).await,
+            "已新增家務 #4：洗碗 每天 20:30，輪流（今天輪到 Jonathan），沒做完 20:45 提醒"
+        );
+        assert!(
+            act(&s, Some("Uj"), dishes(None))
+                .await
+                .contains("已經有同名的家務")
+        );
+        assert!(
+            act(&s, Some("Uj"), Action::Today)
+                .await
+                .contains("洗碗 20:30（Jonathan）：未完成")
+        );
+
+        let edit = |change| Action::EditChore { id: 4, change };
+        assert_eq!(
+            act(
+                &s,
+                Some("Uj"),
+                edit(ChoreChange {
+                    first: Some("vicky".into()),
+                    remind: Some(false),
+                    ..Default::default()
+                })
+            )
+            .await,
+            "已修改家務 #4：洗碗 每天 20:30，輪流（今天輪到 Vicky），不提醒"
+        );
+        assert_eq!(
+            act(
+                &s,
+                Some("Uj"),
+                edit(ChoreChange {
+                    rotate: Some(false),
+                    ..Default::default()
+                })
+            )
+            .await,
+            "已修改家務 #4：洗碗 每天 20:30，誰做都可以，不提醒"
+        );
+        assert_eq!(
+            act(&s, Some("Uj"), Action::CompleteChore { id: 4, by: None }).await,
+            "洗碗 完成，記錄為 Jonathan"
+        );
+        assert_eq!(
+            act(&s, Some("Uj"), Action::RemoveChore { id: 4 }).await,
+            "已刪除家務 #4：洗碗（之前的紀錄保留）"
+        );
+        assert!(
+            act(&s, Some("Uj"), Action::CompleteChore { id: 4, by: None })
+                .await
+                .contains("找不到家務 #4")
+        );
+        assert!(!act(&s, Some("Uj"), Action::Today).await.contains("洗碗"));
+    }
+
+    #[sqlx::test]
     async fn brushing_is_recorded_for_whoever_did_it(pool: PgPool) {
         let s = state(pool);
         act(&s, Some("Uj"), bind("jonathan")).await;
-        let by = |slug: &str| Action::Brushed {
+        let by = |slug: &str| Action::CompleteChore {
+            id: BRUSH,
             by: Some(slug.into()),
         };
         assert_eq!(
@@ -1296,7 +1524,7 @@ mod tests {
             "維妮刷牙 完成，記錄為 Vicky"
         );
         assert!(
-            act(&s, Some("Uj"), Action::UndoBrushed)
+            act(&s, Some("Uj"), Action::UndoChore { id: BRUSH })
                 .await
                 .contains("改回未完成")
         );

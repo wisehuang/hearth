@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-hearth is a LINE group bot for one household: a daily chore rota (Winnie's tooth brushing), memos, timed and daily reminders, and optional long-term memory (Mem0). It is written in Rust (axum + sqlx + PostgreSQL) and deployed on Railway from the `Dockerfile`. User-facing text and README.md are in Traditional Chinese.
+hearth is a LINE group bot for one household: daily chores with an optional two-person rota, added and changed by talking to the bot (seeded with Winnie's tooth brushing), memos, timed and daily reminders, and optional long-term memory (Mem0). It is written in Rust (axum + sqlx + PostgreSQL) and deployed on Railway from the `Dockerfile`. User-facing text and README.md are in Traditional Chinese.
 
 ## Commands
 
@@ -50,6 +50,8 @@ Many tests are `#[sqlx::test]`. They need `DATABASE_URL` pointing at a Postgres 
 To add a tool, add it to `tools::definitions`, `tools::parse_call` and the `Action` enum, then handle it in `commands::run`. The compiler does not catch two more places in `assistant.rs`: a tool that adds something belongs in the `adds` match in `Work::call`, and a new wording for reporting a change belongs in `REPORTS`, which catches the model claiming changes it did not make. Mutating actions require a bound account; read-only ones do not.
 
 **Identity.** LINE accounts map to `persons` (slug, rota order). An account binds itself once with "我是 <slug>". The slug must appear literally in the message (`assistant::Work::may` enforces this). Only `ACCOUNT_MAP_OVERRIDE`, applied at every startup, can rebind an account. An unknown slug in it fails the deploy.
+
+**Chores** (`domain::chores`). Chores are daily; one either rotates through all persons in rota order from an anchor (`rota_start_date`, `rota_start_person_id`) or has no assignee. Tools refer to a chore by id, listed in the snapshot. Removing one sets `archived_at` and deletes today's open instance; past instances stay, and `between` shows an archived chore only on days that have an instance. Active names are unique. Re-anchoring a rota also reassigns today's open instance.
 
 **Scheduler** (`scheduler.rs`). A 60-second in-process tick does the following:
 - ensures today's chore instances exist
