@@ -599,6 +599,61 @@ pub async fn deferred(pool: &PgPool, since: Timestamp) -> Result<Vec<Reminder>> 
         .collect())
 }
 
+/// A tap on a pushed reminder's 完成 button.
+#[derive(Debug, PartialEq)]
+pub enum DoneOutcome {
+    /// `text` was marked done just now.
+    Done { text: String },
+    /// Someone was first.
+    AlreadyDone {
+        text: String,
+        by: String,
+        at: Timestamp,
+    },
+    /// No such push was sent.
+    NotFound,
+}
+
+/// Marks pushed reminder row `push_id` done by `person_id`. The first tap
+/// counts; later taps hear who did it.
+pub async fn complete_push(
+    pool: &PgPool,
+    push_id: i64,
+    person_id: i64,
+    now: Timestamp,
+) -> Result<DoneOutcome> {
+    let done = sqlx::query_scalar!(
+        r#"UPDATE scheduled_pushes SET done_at = $3, done_by = $2
+           WHERE id = $1 AND sent_at IS NOT NULL AND done_at IS NULL
+           RETURNING payload->>'text' AS "text!""#,
+        push_id,
+        person_id,
+        now.to_sqlx()
+    )
+    .fetch_optional(pool)
+    .await?;
+    if let Some(text) = done {
+        return Ok(DoneOutcome::Done { text });
+    }
+    let row = sqlx::query!(
+        r#"SELECT sp.payload->>'text' AS "text!", sp.done_at AS "done_at!",
+                  p.display_name AS "by?"
+             FROM scheduled_pushes sp LEFT JOIN persons p ON p.id = sp.done_by
+            WHERE sp.id = $1 AND sp.sent_at IS NOT NULL AND sp.done_at IS NOT NULL"#,
+        push_id
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(match row {
+        Some(r) => DoneOutcome::AlreadyDone {
+            text: r.text,
+            by: r.by.unwrap_or_default(),
+            at: r.done_at.to_jiff(),
+        },
+        None => DoneOutcome::NotFound,
+    })
+}
+
 /// Deletes a pending reminder, or stops a recurring one (an occurrence already
 /// queued keeps its own id). A row currently claimed by the scheduler may
 /// still go out; the lease window makes that race short and harmless.

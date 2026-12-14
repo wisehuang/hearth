@@ -56,13 +56,15 @@ impl Home {
         }
         let model = std::env::var("OPENAI_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into());
         let key = std::env::var("OPENAI_API_KEY").expect("OPENAI_API_KEY");
+        let effort = std::env::var("OPENAI_REASONING_EFFORT")
+            .unwrap_or_else(|_| hearth::ai::DEFAULT_EFFORT.into());
         Home {
             state: AppState {
                 channel_secret: "s".into(),
                 allowed_group_id: Some("C1".into()),
                 db: pool,
                 line: LineClient::with_base_url("t".into(), "http://127.0.0.1:1".into()),
-                ai: Some(AiClient::new(key, model)),
+                ai: Some(AiClient::new(key, model).with_effort(effort)),
                 memory: Some(MemoryClient::new("m".into(), Some(mem0.uri()))),
                 tz,
                 tasks: Default::default(),
@@ -191,6 +193,14 @@ live!(weekly_turns, h, {
     assert!(r.rotate);
     let vicky = identity::person_for(&h.state.db, "Uv").await.unwrap();
     assert_eq!(r.persons[0], vicky.unwrap().id);
+});
+
+live!(a_lasting_fact_is_offered_for_memory_and_kept_in_mind, h, {
+    let (said, awaiting) = h.hear("維妮的背心買 M 號剛好", false).await.unwrap();
+    assert!(said.contains("記住"), "{said}");
+    assert!(awaiting);
+    // The snapshot already lists the allergy; no search needed to answer.
+    assert!(h.say("維妮可以吃雞肉嗎？").await.contains("過敏"));
 });
 
 live!(questions_are_answered_from_what_is_known, h, {

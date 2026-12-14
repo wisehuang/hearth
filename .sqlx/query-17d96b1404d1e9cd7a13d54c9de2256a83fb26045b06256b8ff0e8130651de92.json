@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE scheduled_pushes SET done_at = $3, done_by = $2\n           WHERE id = $1 AND sent_at IS NOT NULL AND done_at IS NULL\n           RETURNING payload->>'text' AS \"text!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "text!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "17d96b1404d1e9cd7a13d54c9de2256a83fb26045b06256b8ff0e8130651de92"
+}

@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT sp.payload->>'text' AS \"text!\", sp.done_at AS \"done_at!\",\n                  p.display_name AS \"by?\"\n             FROM scheduled_pushes sp LEFT JOIN persons p ON p.id = sp.done_by\n            WHERE sp.id = $1 AND sp.sent_at IS NOT NULL AND sp.done_at IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "text!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "done_at!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "scheduled_pushes",
+            "name": "done_at"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "by?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "persons",
+            "name": "display_name"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      true,
+      true
+    ]
+  },
+  "hash": "29b29d6b9a0a4f91b10cdb56fb0cad976f42ff845e8ab38b67f3bb99ebd54d18"
+}

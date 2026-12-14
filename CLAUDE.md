@@ -58,13 +58,13 @@ To add a tool, add it to `tools::definitions`, `tools::parse_call` and the `Acti
 - delivers due pushes
 - prunes old `processed_events` and conversation rows
 
-Every push goes through the `scheduled_pushes` table. A row is claimed with a lease, and each row reuses one LINE retry key, so a crash, a duplicate tick or overlapping deploys cannot double-send. Push payloads store person ids; these are resolved to LINE mentions only at send time.
+Every push goes through the `scheduled_pushes` table. A row is claimed with a lease, and each row reuses one LINE retry key, so a crash, a duplicate tick or overlapping deploys cannot double-send. Push payloads store person ids; these are resolved to LINE mentions only at send time. A push is a Flex card with a 完成 postback button, preceded by a textV2 line of mentions when anyone has an account (Flex cannot mention; LINE bills per request, so the extra message is free). The button is `a=done&i=<chore instance>` for overdue chores (`payload.chore_instance`) and `a=rdone&p=<push id>` otherwise, recorded in `scheduled_pushes.done_at/done_by`.
 
 **Push budget** (`domain::quota`). The LINE free plan allows 200 messages a month, and a group push costs one message per member. Replies are free. Reminder pushes are capped at 30 a month. Recurring reminders are deliberately excluded from that cap and are bounded only by the 200-message limit. For this reason the bot has no proactive daily summary: users ask for 「今天」 instead.
 
 **"Today" is business-local.** All dates use `AppState.tz` (`TZ_NAME`, default `Asia/Taipei`). Use `chores::local_date(now, tz)`. Chore reads and completions call `ensure_day` first, so nothing depends on a midnight job having run. Handlers take `now: Timestamp` as a parameter, so tests can fix the time.
 
-**Optional integrations.** `AppState.ai` and `AppState.memory` are `None` when their API keys are unset, and features degrade gracefully. Mem0 stores only facts someone explicitly asks the bot to remember. Everything is kept verbatim (`infer: false`) under one household scope, and every read and delete is filtered by that scope.
+**Optional integrations.** `AppState.ai` and `AppState.memory` are `None` when their API keys are unset, and features degrade gracefully. Mem0 stores only facts someone explicitly asks the bot to remember, or agrees to when the bot offers 「要我記住嗎？」 (`MEMORY_RULES`, added to the instructions only when Mem0 is on). The first page of memories (up to 50) goes into every household snapshot, with a 3-second limit so a slow Mem0 can't eat the reply window. Everything is kept verbatim (`infer: false`) under one household scope, and every read and delete is filtered by that scope.
 
 **Layout.** `domain/` holds the DB logic per concept, as free functions that take `&PgPool`. `handlers/` holds webhook dispatch, AI execution and reply formatting (including Flex cards). `line/` holds signature verification, webhook types and the API client.
 

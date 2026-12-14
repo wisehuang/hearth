@@ -93,7 +93,7 @@ async fn dispatch(state: Arc<AppState>, events: Vec<Event>) {
 /// One event from the allowed group. Text for the bot ("hearth …",
 /// @-mention, a reply quoting a bot message, or the next thing said by
 /// someone the bot just asked a question) goes to the AI; anything else is
-/// chat and stays local. Postbacks are 「今天」 button taps. Every reply is
+/// chat and stays local. Postbacks are 完成 button taps (「今天」 and pushed reminders). Every reply is
 /// recorded as conversation context.
 async fn handle(state: &AppState, event: &Event) {
     let user_id = match &event.source {

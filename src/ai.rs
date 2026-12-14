@@ -12,6 +12,12 @@ use serde_json::{Value, json};
 
 const API_BASE: &str = "https://api.openai.com";
 pub const DEFAULT_MODEL: &str = "gpt-6-luna";
+/// More thought than `low` for matching 「飼料買好了」 to the right memo or
+/// working out 「下下週三」, still well inside the 45-second budget.
+pub const DEFAULT_EFFORT: &str = "medium";
+/// Accepted `OPENAI_REASONING_EFFORT` values; a typo fails at startup
+/// instead of on every request.
+pub const EFFORTS: [&str; 6] = ["none", "minimal", "low", "medium", "high", "xhigh"];
 
 #[derive(Clone)]
 pub struct AiClient {
@@ -19,6 +25,7 @@ pub struct AiClient {
     base_url: String,
     api_key: String,
     model: String,
+    effort: String,
 }
 
 /// What the model produced in one turn.
@@ -58,7 +65,9 @@ impl AiClient {
 
     pub fn with_base_url(api_key: String, model: String, base_url: String) -> Self {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
+            // The caller's 45-second budget for all turns is what counts;
+            // this only stops a hung connection outliving it.
+            .timeout(Duration::from_secs(45))
             .build()
             .expect("reqwest client with static config");
         Self {
@@ -66,7 +75,14 @@ impl AiClient {
             base_url,
             api_key,
             model,
+            effort: DEFAULT_EFFORT.to_owned(),
         }
+    }
+
+    /// Reasoning effort, one of [`EFFORTS`].
+    pub fn with_effort(mut self, effort: String) -> Self {
+        self.effort = effort;
+        self
     }
 
     /// One turn over `input`. With `may_call` false the model has to answer.
@@ -86,7 +102,7 @@ impl AiClient {
             // Family chat: don't keep it on OpenAI's side.
             "store": false,
             "include": ["reasoning.encrypted_content"],
-            "reasoning": {"effort": "low"},
+            "reasoning": {"effort": self.effort},
             "text": {"format": {
                 "type": "json_schema",
                 "name": "answer",
@@ -251,6 +267,7 @@ mod tests {
         assert_eq!(sent[0]["include"], json!(["reasoning.encrypted_content"]));
         assert_eq!(sent[0]["text"]["format"]["strict"], true);
         assert_eq!(sent[0]["tool_choice"], "auto");
+        assert_eq!(sent[0]["reasoning"]["effort"], DEFAULT_EFFORT);
         assert_eq!(sent[1]["tool_choice"], "none");
         assert!(ai.step("", &input, &json!([]), true).await.is_err(), "500");
     }
